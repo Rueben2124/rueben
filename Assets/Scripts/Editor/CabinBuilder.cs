@@ -17,9 +17,10 @@ namespace FlightSim.Build
     public static class CabinBuilder
     {
         static Material floorMat, aisleCarpet, wallPanel, ceilingMat, binMat, binLip, seatShell, seatFabric, headrestCover,
-                        lightStrip, readingLight, bulkheadMat, galleyMat, worktop, glass, doorMat, exitSign,
-                        cockpitGrey, cockpitFloor, panelBlack, glareshield, screenSky, screenGround, screenNav, screenEngine,
-                        screenLine, magenta, amber, buttonGreen, pedestalMat, leverKnob, pilotSeatMat, stickMat;
+                        lightStrip, moodBlue, readingLight, bulkheadMat, galleyMat, worktop, glass, doorMat, exitSign,
+                        cockpitGrey, cockpitFloor, panelBlack, glareshield, screenSky, screenGround, screenSkyBand,
+                        screenGroundBand, screenNav, screenEngine, screenLine, magenta, amber, buttonGreen, fcuGlow,
+                        pedestalMat, leverKnob, pilotSeatMat, stickMat;
 
         public static void Build()
         {
@@ -39,9 +40,10 @@ namespace FlightSim.Build
 
             SceneKit.Environment(new Vector3(40f, 60f, 0f), 1.1f, 300f, 1800f);
             SceneKit.Player(C.PlayerSpawn, C.PlayerSpawnYaw);
+            // notBuiltMessage is null now that scene 3 exists: SceneFader only shows it when a
+            // scene isn't in the build yet, so it would never be seen from here regardless.
             SceneKit.Zone("Take-off Zone (Thrust Levers)", C.TakeoffZoneCentre, C.TakeoffZoneSize,
-                          "Press E to take off", FlightLayout.TakeoffScene,
-                          "Take-off is scene 3 - it hasn't been built yet.");
+                          "Press E to take off", FlightLayout.TakeoffScene, null);
             SceneKit.GameSystems("On Board - Flight FS 204", "Walk the cabin, then head through the open door to the cockpit");
 
             SceneKit.Save(scene, FlightLayout.CabinScene);
@@ -59,6 +61,7 @@ namespace FlightSim.Build
             seatFabric    = Prim.Mat("Cabin Seat Fabric", new Color(0.13f, 0.22f, 0.42f), 0f, 0.1f);
             headrestCover = Prim.Mat("Headrest Cover", new Color(0.85f, 0.85f, 0.82f), 0f, 0.1f);
             lightStrip    = Prim.Emissive("Cabin Light Strip", Color.white, new Color(1.3f, 1.25f, 1.1f));
+            moodBlue      = Prim.Emissive("Cabin Mood Light", new Color(0.2f, 0.45f, 1f), new Color(0.5f, 1.1f, 3.2f));
             readingLight  = Prim.Emissive("Reading Light Panel", new Color(0.8f, 0.8f, 0.78f), new Color(0.25f, 0.25f, 0.22f));
             bulkheadMat   = Prim.Mat("Bulkhead", new Color(0.7f, 0.72f, 0.75f));
             galleyMat     = Prim.Mat("Galley Steel", new Color(0.72f, 0.74f, 0.76f), 0.7f, 0.55f);
@@ -72,12 +75,19 @@ namespace FlightSim.Build
             glareshield   = Prim.Mat("Glareshield", new Color(0.1f, 0.1f, 0.11f));
             screenSky     = Prim.Emissive("Screen Sky", new Color(0.15f, 0.4f, 0.9f), new Color(0.2f, 0.55f, 1.3f));
             screenGround  = Prim.Emissive("Screen Ground", new Color(0.5f, 0.3f, 0.12f), new Color(0.6f, 0.35f, 0.12f));
+            // Brighter bands right at the horizon - real PFDs shade the sky/ground graphic so it
+            // reads lightest near the horizon and darker away from it; these two strips fake that.
+            screenSkyBand    = Prim.Emissive("Screen Sky Band", new Color(0.35f, 0.55f, 0.95f), new Color(0.45f, 0.75f, 1.7f));
+            screenGroundBand = Prim.Emissive("Screen Ground Band", new Color(0.65f, 0.45f, 0.22f), new Color(0.8f, 0.55f, 0.24f));
             screenNav     = Prim.Emissive("Screen Nav", new Color(0.02f, 0.05f, 0.04f), new Color(0.02f, 0.12f, 0.06f));
             screenEngine  = Prim.Emissive("Screen Engine", new Color(0.03f, 0.04f, 0.08f), new Color(0.05f, 0.1f, 0.25f));
             screenLine    = Prim.Emissive("Screen Line", Color.white, new Color(1.2f, 1.2f, 1.2f));
             magenta       = Prim.Emissive("Screen Magenta", new Color(1f, 0.2f, 0.9f), new Color(1.2f, 0.2f, 1f));
             amber         = Prim.Emissive("Caution Amber", new Color(1f, 0.6f, 0.1f), new Color(2f, 1.1f, 0.1f));
             buttonGreen   = Prim.Emissive("Button Green", new Color(0.2f, 1f, 0.4f), new Color(0.2f, 1f, 0.35f));
+            // A distinct, punchier glow for the FCU's two selector windows so they read as their
+            // own lit display rather than blending into the generic white Screen Line accents.
+            fcuGlow       = Prim.Emissive("FCU Glow", new Color(0.3f, 0.85f, 1f), new Color(0.5f, 2.4f, 2.8f));
             pedestalMat   = Prim.Mat("Pedestal", new Color(0.22f, 0.23f, 0.25f), 0.2f, 0.35f);
             leverKnob     = Prim.Mat("Thrust Lever Knob", new Color(0.85f, 0.85f, 0.85f), 0.3f, 0.6f);
             pilotSeatMat  = Prim.Mat("Pilot Seat", new Color(0.12f, 0.12f, 0.13f), 0f, 0.2f);
@@ -224,7 +234,22 @@ namespace FlightSim.Build
                                        new Vector3(to - from - 0.4f, 0.03f, 0.12f), lightStrip));
 
             foreach (float x in new[] { -10f, -6f, -2f, 2f, 5.5f })
-                SceneKit.PointLight(t, "Cabin Light", new Vector3(x, 2.05f, 0f), new Color(1f, 0.93f, 0.82f), 1f, 5f);
+                SceneKit.PointLight(t, "Cabin Light", new Vector3(x, 2.05f, 0f), new Color(1f, 0.93f, 0.82f), 0.55f, 5f);
+
+            // A blue mood-lighting strip along each side, where the ceiling meets the wall, plus a
+            // second strip right along the overhead bin lip so the blue reads from the aisle too -
+            // dimmed-down warm light alongside it, the way a real cabin looks during boarding
+            // rather than a normal cruise reading-light look.
+            foreach (int side in new[] { -1, 1 })
+            {
+                Prim.NoShadow(Prim.Box(t, "Ceiling Mood Strip", new Vector3((from + to) * 0.5f, C.CeilingY - 0.04f, side * (C.HalfWidth - 0.08f)),
+                                       new Vector3(to - from - 0.4f, 0.03f, 0.09f), moodBlue));
+                Prim.NoShadow(Prim.Box(t, "Bin Mood Strip", new Vector3((from + to) * 0.5f, C.CeilingY - 0.32f, side * 0.78f),
+                                       new Vector3(to - from - 0.4f, 0.04f, 0.05f), moodBlue));
+            }
+
+            foreach (float x in new[] { -9f, -6f, -3f, 0f, 3f })
+                SceneKit.PointLight(t, "Cabin Mood Light", new Vector3(x, 2.1f, 0f), new Color(0.3f, 0.5f, 1f), 1.1f, 7f);
         }
 
         // --------------------------------------------------------------------- cockpit
@@ -264,13 +289,32 @@ namespace FlightSim.Build
                 // A320s have a sidestick on the outer console instead of a yoke in front of the pilot.
                 Prim.Box(k, "Side Console", new Vector3(8.4f, 0.35f, side * 1.35f), new Vector3(1.2f, 0.7f, 0.4f), pedestalMat);
                 Prim.Cyl(k, "Sidestick", new Vector3(8.6f, 0.8f, side * 1.35f), 0.025f, 0.2f, new Vector3(0f, 0f, -10f), stickMat);
+
+                // A warm little reading-light glow over each pilot's shoulder, the way a real
+                // flight deck mixes its cool instrument light with warm utility lighting.
+                SceneKit.PointLight(k, "Warm Seat Light", new Vector3(C.PilotSeatX - 0.35f, 1.75f, side * C.PilotSeatZ),
+                                    new Color(1f, 0.8f, 0.52f), 0.5f, 2.2f);
             }
 
-            // Overhead switch panel with a few lit buttons.
-            Prim.Box(k, "Overhead Panel", new Vector3(9.2f, ceil - 0.05f, 0f), new Vector3(1.6f, 0.08f, 1.2f), panelBlack);
-            for (int i = 0; i < 6; i++)
-                Prim.NoShadow(Prim.Box(k, "Overhead Button", new Vector3(8.7f + i * 0.2f, ceil - 0.1f, (i % 2 == 0 ? -0.3f : 0.3f)),
-                                       new Vector3(0.05f, 0.02f, 0.05f), i == 4 ? amber : buttonGreen));
+            // A warm downlight over the pedestal and thrust levers - otherwise the only light down
+            // there is whatever spills from the cold instrument glow above.
+            SceneKit.PointLight(k, "Pedestal Warm Light", C.ThrottleCentre + new Vector3(0f, 1.3f, 0f),
+                                new Color(1f, 0.76f, 0.48f), 0.5f, 2f);
+
+            // Overhead switch panel - a dense 2-row grid of lit switches, the way a real airliner's
+            // overhead looks from underneath (see CockpitKit, which builds the same panel for
+            // scenes 3 and 4 off the same material names).
+            Prim.Box(k, "Overhead Panel", new Vector3(9.2f, ceil - 0.05f, 0f), new Vector3(1.9f, 0.08f, 1.4f), panelBlack);
+            for (int row = 0; row < 2; row++)
+            {
+                float rowZ = row == 0 ? -0.35f : 0.35f;
+                for (int i = 0; i < 8; i++)
+                {
+                    bool warn = (i + row) % 5 == 4;
+                    Prim.NoShadow(Prim.Box(k, "Overhead Switch", new Vector3(8.45f + i * 0.2f, ceil - 0.1f, rowZ),
+                                           new Vector3(0.05f, 0.02f, 0.05f), warn ? amber : buttonGreen));
+                }
+            }
 
             SceneKit.PointLight(k, "Cockpit Light", new Vector3(8.4f, 1.9f, 0f), new Color(1f, 0.93f, 0.82f), 0.6f, 3f);
         }
@@ -284,28 +328,74 @@ namespace FlightSim.Build
         {
             Prim.Box(k, "Glareshield", new Vector3(C.PanelX + 0.15f, 1.33f, 0f), new Vector3(0.5f, 0.08f, 2.8f), glareshield);
 
+            // The FCU - the amber-lit autopilot strip real airliners carry along the glareshield,
+            // a row of mode buttons either side of two small selector windows.
+            for (int i = 0; i < 5; i++)
+            {
+                float z = -1.1f + i * 0.14f;
+                Prim.NoShadow(Prim.Box(k, "FCU Button", new Vector3(C.PanelX - 0.11f, 1.35f, z), new Vector3(0.02f, 0.02f, 0.08f), amber));
+                Prim.NoShadow(Prim.Box(k, "FCU Button", new Vector3(C.PanelX - 0.11f, 1.35f, -z), new Vector3(0.02f, 0.02f, 0.08f), amber));
+            }
+            foreach (float z in new[] { -0.28f, 0.28f })
+                Prim.NoShadow(Prim.Box(k, "FCU Window", new Vector3(C.PanelX - 0.11f, 1.31f, z), new Vector3(0.015f, 0.05f, 0.16f), fcuGlow));
+
             var panel = Prim.Empty(k, "Instrument Panel", new Vector3(C.PanelX, 0.98f, 0f), new Vector3(0f, 0f, 18f)).transform;
             Prim.Box(panel, "Panel Face", Vector3.zero, new Vector3(0.12f, 0.62f, 2.9f), panelBlack);
 
             foreach (int side in new[] { -1, 1 })
             {
-                // Primary flight display: the artificial horizon, blue sky over brown ground.
+                // Primary flight display: the artificial horizon, blue sky over brown ground,
+                // with a speed tape on the left edge and an altitude tape on the right, the way a
+                // real PFD frames the horizon with its two scrolling scales.
                 float pfd = side * 1.05f;
                 Prim.NoShadow(Prim.Box(panel, "PFD Sky", new Vector3(-0.07f, 0.08f, pfd), new Vector3(0.01f, 0.16f, 0.42f), screenSky));
                 Prim.NoShadow(Prim.Box(panel, "PFD Ground", new Vector3(-0.07f, -0.08f, pfd), new Vector3(0.01f, 0.16f, 0.42f), screenGround));
                 Prim.NoShadow(Prim.Box(panel, "PFD Horizon", new Vector3(-0.076f, 0f, pfd), new Vector3(0.005f, 0.012f, 0.3f), screenLine));
+                Prim.NoShadow(Prim.Box(panel, "PFD FMA", new Vector3(-0.076f, 0.145f, pfd), new Vector3(0.005f, 0.02f, 0.1f), buttonGreen));
 
-                // Navigation display: dark screen with the planned route in magenta.
+                // Brighter banding right at the horizon, plus a couple of short pitch-ladder
+                // rungs either side of it - the shading and degree marks a real PFD draws around
+                // the horizon line, instead of two flat colour blocks.
+                Prim.NoShadow(Prim.Box(panel, "PFD Sky Band", new Vector3(-0.071f, 0.04f, pfd), new Vector3(0.005f, 0.08f, 0.4f), screenSkyBand));
+                Prim.NoShadow(Prim.Box(panel, "PFD Ground Band", new Vector3(-0.071f, -0.04f, pfd), new Vector3(0.005f, 0.08f, 0.4f), screenGroundBand));
+                foreach (float ladderY in new[] { 0.1f, -0.1f })
+                    Prim.NoShadow(Prim.Box(panel, "Pitch Ladder", new Vector3(-0.077f, ladderY, pfd), new Vector3(0.004f, 0.01f, 0.14f), screenLine));
+
+                // Flight path vector: the small winged hub a real PFD overlays on the horizon to
+                // show the aircraft's actual flight path - magenta here so it stays legible
+                // against the sky/ground graphic.
+                Prim.NoShadow(Prim.Box(panel, "Flight Path Vector", new Vector3(-0.079f, 0.02f, pfd), new Vector3(0.004f, 0.016f, 0.016f), magenta));
+                foreach (float wingZ in new[] { -0.05f, 0.05f })
+                    Prim.NoShadow(Prim.Box(panel, "FPV Wing", new Vector3(-0.079f, 0.02f, pfd + wingZ), new Vector3(0.004f, 0.008f, 0.03f), magenta));
+
+                foreach (float edge in new[] { -0.19f, 0.19f })
+                {
+                    Prim.NoShadow(Prim.Box(panel, "PFD Tape", new Vector3(-0.075f, 0f, pfd + edge), new Vector3(0.005f, 0.3f, 0.035f), screenLine));
+                    foreach (float ty in new[] { -0.08f, 0f, 0.08f })
+                        Prim.NoShadow(Prim.Box(panel, "PFD Tape Tick", new Vector3(-0.078f, ty, pfd + edge), new Vector3(0.004f, 0.01f, 0.05f), panelBlack));
+                }
+                Prim.NoShadow(Prim.Box(panel, "PFD Heading Strip", new Vector3(-0.076f, -0.15f, pfd), new Vector3(0.005f, 0.01f, 0.38f), screenLine));
+                Prim.NoShadow(Prim.Box(panel, "PFD Heading Bug", new Vector3(-0.078f, -0.15f, pfd), new Vector3(0.004f, 0.025f, 0.014f), amber));
+
+                // Navigation display: dark screen with the planned route in magenta, a couple of
+                // waypoint dots along it, and a heading tick standing in for the compass rose.
                 float nd = side * 0.42f;
                 Prim.NoShadow(Prim.Box(panel, "Nav Display", new Vector3(-0.07f, 0f, nd), new Vector3(0.01f, 0.32f, 0.42f), screenNav));
                 Prim.NoShadow(Prim.Box(panel, "Nav Route", new Vector3(-0.076f, 0.03f, nd), new Vector3(0.005f, 0.2f, 0.012f), magenta));
+                foreach (float wy in new[] { -0.08f, 0.11f })
+                    Prim.NoShadow(Prim.Box(panel, "Nav Waypoint", new Vector3(-0.078f, wy, nd), new Vector3(0.004f, 0.018f, 0.018f), magenta));
                 Prim.NoShadow(Prim.Box(panel, "Nav Aircraft", new Vector3(-0.076f, -0.1f, nd), new Vector3(0.005f, 0.02f, 0.06f), amber));
+                Prim.NoShadow(Prim.Box(panel, "Nav Heading Tick", new Vector3(-0.078f, 0.15f, nd), new Vector3(0.004f, 0.02f, 0.012f), screenLine));
             }
 
-            // Engine display in the middle.
+            // Engine display in the middle - a small grid of gauge blocks rather than a single
+            // readout, the way a real EICAS/ECAM stacks several engine parameters at once.
             Prim.NoShadow(Prim.Box(panel, "Engine Display", new Vector3(-0.07f, 0f, 0f), new Vector3(0.01f, 0.32f, 0.3f), screenEngine));
-            foreach (float z in new[] { -0.07f, 0.07f })
-                Prim.NoShadow(Prim.Box(panel, "Engine Gauge", new Vector3(-0.076f, 0.07f, z), new Vector3(0.005f, 0.08f, 0.08f), buttonGreen));
+            Prim.NoShadow(Prim.Box(panel, "Engine Gauge", new Vector3(-0.076f, 0.09f, -0.07f), new Vector3(0.005f, 0.07f, 0.08f), buttonGreen));
+            Prim.NoShadow(Prim.Box(panel, "Engine Gauge", new Vector3(-0.076f, 0.09f, 0.07f), new Vector3(0.005f, 0.07f, 0.08f), buttonGreen));
+            Prim.NoShadow(Prim.Box(panel, "Engine Gauge", new Vector3(-0.076f, -0.03f, -0.07f), new Vector3(0.005f, 0.05f, 0.08f), amber));
+            Prim.NoShadow(Prim.Box(panel, "Engine Gauge", new Vector3(-0.076f, -0.03f, 0.07f), new Vector3(0.005f, 0.05f, 0.08f), screenLine));
+            Prim.NoShadow(Prim.Box(panel, "Engine Gauge", new Vector3(-0.076f, -0.13f, 0f), new Vector3(0.005f, 0.04f, 0.2f), buttonGreen));
 
             // Master caution light, flashing.
             SceneKit.Blinker(panel, "Master Caution", new Vector3(-0.08f, 0.26f, -0.75f), 0.035f, amber, Color.black, 0f, 0.5f, 0.5f, 0f);

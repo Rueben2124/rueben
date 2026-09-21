@@ -15,6 +15,10 @@ namespace FlightSim
     ///
     /// There is also an autopilot (WalkTo) that the automated playtest uses to walk the route
     /// without a keyboard. A player never triggers it.
+    ///
+    /// Walking (inputEnabled) and looking (canLook) are separate switches. Both scene changes
+    /// and FlightSequence (scenes 3 and 4) turn off inputEnabled so you can't wander off, but
+    /// FlightSequence leaves canLook on, so you can still look around while it flies the plane.
     /// </summary>
     [RequireComponent(typeof(CharacterController))]
     public class PlayerController : MonoBehaviour
@@ -33,8 +37,10 @@ namespace FlightSim
         public float maxLookUpDown = 80f;
 
         [Header("State")]
-        [Tooltip("Switched off while the screen fades to black between scenes.")]
+        [Tooltip("Switched off while the screen fades to black between scenes, and while FlightSequence is flying scenes 3 and 4 for you. Walking only - see canLook.")]
         public bool inputEnabled = true;
+        [Tooltip("Mouse look, kept separate from inputEnabled so you can still look around the cockpit while FlightSequence has walking switched off.")]
+        public bool canLook = true;
 
         CharacterController controller;
         float yaw;          // left/right, in degrees
@@ -92,7 +98,7 @@ namespace FlightSim
 
         void Look()
         {
-            bool mouseControlsView = inputEnabled && !hasAutopilotTarget &&
+            bool mouseControlsView = canLook && !hasAutopilotTarget &&
                                      Cursor.lockState == CursorLockMode.Locked;
 
             if (mouseControlsView)
@@ -112,6 +118,19 @@ namespace FlightSim
 
         void Walk()
         {
+            // Nothing to do while neither walking nor being autopiloted - and critically, nothing
+            // to apply gravity to either. FlightSequence leaves inputEnabled off for the whole
+            // flight (tens of seconds, standing dead still), and without this early-out, gravity
+            // was being integrated into fallSpeed every one of those frames regardless - if
+            // isGrounded ever flickered false for even an instant that long, fallSpeed would climb
+            // and the CharacterController would quietly sink through the cockpit floor. Third
+            // person never showed it, since that camera is positioned off the exterior plane's
+            // transform, not the player's - but switching back to first person re-anchors the
+            // camera to wherever the player actually is, which is how this surfaced: the cockpit
+            // simply wasn't there any more by the time you looked. "Strapped in" now really means
+            // frozen in place, not just unable to walk.
+            if (!hasAutopilotTarget && !inputEnabled) return;
+
             Vector3 move = Vector3.zero;
 
             if (hasAutopilotTarget)
@@ -134,7 +153,7 @@ namespace FlightSim
                     pitch = Mathf.MoveTowards(pitch, 0f, 90f * Time.deltaTime);
                 }
             }
-            else if (inputEnabled)
+            else
             {
                 // GetAxisRaw gives -1, 0 or 1 straight from the keys (A/D and W/S, or the arrows).
                 float right = Input.GetAxisRaw("Horizontal");

@@ -15,7 +15,7 @@ namespace FlightSim.Build
     public static class TerminalBuilder
     {
         static Material floorTile, carpet, wall, ceiling, frame, glass, door, seatFrame, seatCushion,
-                        lightPanel, boardCasing, boardScreen, gateSign, deskBody, deskTop, pillar, pot, leaves;
+                        lightPanel, boardCasing, boardScreen, gateSign, deskBody, deskTop, pillar, pot, leaves, pastry;
 
         public static void Build()
         {
@@ -30,6 +30,9 @@ namespace FlightSim.Build
             DeparturesBoard(hall);
             CeilingLights(hall);
             Plants(hall);
+            Kiosk(hall);
+            Cafe(hall);
+            Signage(hall);
 
             var outside = new GameObject("Outside").transform;
             Ground(outside);
@@ -70,6 +73,7 @@ namespace FlightSim.Build
             pillar      = Prim.Mat("Pillar", new Color(0.92f, 0.92f, 0.92f), 0.1f, 0.4f);
             pot         = Prim.Mat("Plant Pot", new Color(0.3f, 0.3f, 0.32f), 0.2f, 0.4f);
             leaves      = Prim.Mat("Plant Leaves", new Color(0.2f, 0.45f, 0.22f), 0f, 0.1f);
+            pastry      = Prim.Mat("Pastry Case Item", new Color(0.75f, 0.55f, 0.3f), 0f, 0.3f);
         }
 
         // ---------------------------------------------------------------------- inside
@@ -249,6 +253,50 @@ namespace FlightSim.Build
             }
         }
 
+        /// <summary>A self check-in kiosk against the back wall, west end - flavour only, "Press E" just answers you.</summary>
+        static void Kiosk(Transform t)
+        {
+            Vector3 pos = new Vector3(-16f, 0f, -5f);
+
+            Prim.Box(t, "Kiosk Stand", pos + new Vector3(0f, 0.55f, 0f), new Vector3(0.6f, 1.1f, 0.5f), deskBody, true);
+            Prim.Box(t, "Kiosk Stand Top", pos + new Vector3(0f, 1.12f, 0f), new Vector3(0.65f, 0.04f, 0.55f), deskTop);
+            Prim.NoShadow(Prim.Box(t, "Kiosk Screen", pos + new Vector3(0f, 1.25f, 0.2f), new Vector3(0.45f, 0.35f, 0.03f), boardScreen));
+            Prim.Text3D(t, "Kiosk Label", pos + new Vector3(0f, 1.5f, 0.24f), Vector3.zero, "SELF CHECK-IN", 0.018f, new Color(1f, 0.85f, 0.3f));
+
+            SceneKit.Zone("Kiosk Zone", pos + new Vector3(0f, 1f, 0.9f), new Vector3(1.4f, 2f, 1.2f),
+                          "Press E to check in", "", "You're already checked in - your boarding pass is on your phone.");
+        }
+
+        /// <summary>A small coffee stall against the back wall, east end - another "Press E" flavour zone.</summary>
+        static void Cafe(Transform t)
+        {
+            Vector3 pos = new Vector3(16f, 0f, -5f);
+
+            Prim.Box(t, "Cafe Counter", pos + new Vector3(0f, 0.5f, 0f), new Vector3(3.2f, 1f, 0.8f), deskBody, true);
+            Prim.Box(t, "Cafe Counter Top", pos + new Vector3(0f, 1.02f, 0f), new Vector3(3.3f, 0.05f, 0.9f), deskTop);
+            Prim.Box(t, "Cafe Menu Board", pos + new Vector3(0f, 2f, -0.35f), new Vector3(2.6f, 1f, 0.1f), boardCasing);
+            Prim.NoShadow(Prim.Box(t, "Cafe Menu Screen", pos + new Vector3(0f, 2f, -0.3f), new Vector3(2.3f, 0.75f, 0.02f), boardScreen));
+            Prim.Text3D(t, "Cafe Menu Title", pos + new Vector3(0f, 2.28f, -0.28f), Vector3.zero, "SKY CAFE", 0.026f, new Color(1f, 0.85f, 0.3f));
+            Prim.Text3D(t, "Cafe Menu Items", pos + new Vector3(0f, 1.95f, -0.28f), Vector3.zero, "COFFEE - TEA - PASTRIES", 0.016f, new Color(0.95f, 0.95f, 0.9f));
+
+            foreach (float x in new[] { -1f, 0f, 1f })
+                Prim.Box(t, "Pastry Case Item", pos + new Vector3(x, 1.12f, 0.15f), new Vector3(0.28f, 0.14f, 0.28f), pastry);
+
+            SceneKit.Zone("Cafe Zone", pos + new Vector3(0f, 1f, 0.9f), new Vector3(2.2f, 2f, 1.2f),
+                          "Press E for a coffee", "", "Maybe after we land - boarding's about to start.");
+        }
+
+        /// <summary>A wayfinding sign on the west wall, well clear of the departures board on the back wall.</summary>
+        static void Signage(Transform t)
+        {
+            float x = -T.HalfWidth + 0.11f;
+
+            Prim.Box(t, "Wayfinding Sign", new Vector3(x, 4f, 0f), new Vector3(0.08f, 0.7f, 4.2f), boardCasing);
+            Prim.NoShadow(Prim.Box(t, "Wayfinding Sign Face", new Vector3(x + 0.06f, 4f, 0f), new Vector3(0.02f, 0.6f, 4f), gateSign));
+            Prim.Text3D(t, "Wayfinding Text", new Vector3(x + 0.08f, 4f, 0f), new Vector3(0f, -90f, 0f),
+                        "GATES 1-12   BAGGAGE CLAIM", 0.02f, Color.white);
+        }
+
         static void People(Transform t)
         {
             // (bench index, row index, seat index) for the people sitting down.
@@ -288,6 +336,9 @@ namespace FlightSim.Build
             Prim.Box(o, "Terminal Lower Floor", new Vector3(0f, (g - 0.1f) * 0.5f, midZ), new Vector3(width, -g - 0.1f, T.WindowZ - T.BackWallZ), SharedParts.Facade);
             Prim.Box(o, "Terminal Roof", new Vector3(0f, T.CeilingY + 0.35f, midZ + 0.4f),
                      new Vector3(width + 0.2f, 0.6f, T.WindowZ - T.BackWallZ + 1.4f), SharedParts.Roof);
+
+            // Visible through the window, beyond and to the side of the plane.
+            SharedParts.ATCTower(o, new Vector3(48f, g, 128f));
         }
 
         /// <summary>

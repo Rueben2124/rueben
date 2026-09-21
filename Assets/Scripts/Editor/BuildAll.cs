@@ -10,13 +10,17 @@ namespace FlightSim.Build
     /// <summary>
     /// The Tools > Flight Sim menu, and the project settings the scenes rely on.
     ///
-    /// "Build Scenes" is the important one. It runs both scene builders, which create
-    /// Assets/Scenes/01_Terminal.unity and 02_Cabin.unity from scratch, and lists them in the
-    /// build settings so one can load the other.
+    /// "Build Scenes" is the important one. It runs all four scene builders, which create
+    /// Assets/Scenes/01_Terminal.unity through 04_Landing.unity from scratch, and lists them in
+    /// the build settings so each can load the next.
     /// </summary>
     public static class BuildAll
     {
-        public static readonly string[] Scenes = { FlightLayout.TerminalScene, FlightLayout.CabinScene };
+        public static readonly string[] Scenes =
+        {
+            FlightLayout.TerminalScene, FlightLayout.CabinScene,
+            FlightLayout.TakeoffScene, FlightLayout.LandingScene
+        };
 
         [MenuItem("Tools/Flight Sim/Build Scenes", priority = 0)]
         public static void Build()
@@ -28,6 +32,8 @@ namespace FlightSim.Build
 
             TerminalBuilder.Build();
             CabinBuilder.Build();
+            TakeoffBuilder.Build();
+            LandingBuilder.Build();
 
             AddScenesToBuildSettings();
             AssetDatabase.SaveAssets();
@@ -48,6 +54,18 @@ namespace FlightSim.Build
         public static void OpenScene2()
         {
             Open(FlightLayout.CabinScene);
+        }
+
+        [MenuItem("Tools/Flight Sim/Open Scene 3 (Takeoff)", priority = 22)]
+        public static void OpenScene3()
+        {
+            Open(FlightLayout.TakeoffScene);
+        }
+
+        [MenuItem("Tools/Flight Sim/Open Scene 4 (Landing)", priority = 23)]
+        public static void OpenScene4()
+        {
+            Open(FlightLayout.LandingScene);
         }
 
         static void Open(string sceneName)

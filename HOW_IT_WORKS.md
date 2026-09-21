@@ -20,20 +20,24 @@ There are two kinds of script in this project.
 | `PromptHUD` | Draw the text on screen |
 | `BlinkingLight` | Flash the plane's beacon and the cockpit's caution light |
 | `PassengerIdle` | Make passengers turn their heads now and then |
+| `FlightSequence` | Run scenes 3 and 4: script the ground roll/gear/final approach, hand the middle of the flight to the player, move the world, show messages |
 | `FlightLayout` | Not a behaviour: a list of every size and position |
 
 **Editor scripts** (`Assets/Scripts/Editor/`) never run in the game. They **build the scenes**:
 
 | Script | Its one job |
 |---|---|
-| `BuildAll` | The Tools → Flight Sim menu; runs the two builders |
+| `BuildAll` | The Tools → Flight Sim menu; runs all four builders |
 | `TerminalBuilder` | Creates scene 1: the hall, the window, the plane, the runway |
 | `CabinBuilder` | Creates scene 2: the cabin, the seats, the cockpit |
-| `SharedParts` | Wings, engines, runway, jet bridge, used by both builders |
+| `CockpitKit` | The cockpit shell scenes 3 and 4 share - a sealed-off copy of scene 2's |
+| `TakeoffBuilder` | Creates scene 3: the cockpit, the runway, take-off and climb to cruise |
+| `LandingBuilder` | Creates scene 4: the cockpit, descent, landing, taxi to the gate |
+| `SharedParts` | Wings, engines, runway, jet bridge, clouds - used by more than one builder |
 | `Figures` | Builds a sitting or standing person from simple shapes |
 | `SceneKit` | The sun, sky, player, HUD and fader every scene needs |
 | `Prim` | Places a cube/cylinder/sphere with a colour; makes materials |
-| `SceneSnapshot` | Takes 8 pictures of the scenes |
+| `SceneSnapshot` | Takes 12 pictures across the four scenes |
 | `Playtest` | Plays the whole game by itself and reports PASSED/FAILED |
 
 How they connect:
@@ -43,16 +47,25 @@ flowchart LR
     subgraph Editor["Editor time (Tools → Flight Sim → Build Scenes)"]
         L[FlightLayout<br/>all the numbers] --> TB[TerminalBuilder]
         L --> CB[CabinBuilder]
+        L --> KB[TakeoffBuilder]
+        L --> LB[LandingBuilder]
+        CK[CockpitKit] --> KB
+        CK --> LB
         TB --> S1[(01_Terminal.unity)]
         CB --> S2[(02_Cabin.unity)]
+        KB --> S3[(03_Takeoff.unity)]
+        LB --> S4[(04_Landing.unity)]
     end
 
     subgraph Play["Play time"]
         P[PlayerController] -->|position| I[Interactable]
         I -->|prompt text| H[PromptHUD]
         I -->|E pressed| F[SceneFader]
-        F -->|next scene exists| S2b[load 02_Cabin]
-        F -->|scene 3 missing| H
+        F -->|next scene exists| Load[load the next scene]
+        F -->|scene missing| H
+        FS[FlightSequence] -->|moves| W[World: ground, runway, clouds]
+        FS -->|messages| H
+        FS -->|switches on when done| I
     end
 ```
 
@@ -84,9 +97,46 @@ flowchart LR
    - It switches off player input, fades to black over 0.8 s, and calls `SceneManager.LoadScene`.
 7. **Scene 2 loads**, and everything from step 2 happens again, this time in the cabin. Scene 1's
    objects are destroyed.
-8. **In the cockpit you press E.** `SceneFader.GoTo("03_Takeoff")` finds scene 3 is **not** in
-   Build Settings, so instead of loading it asks `PromptHUD` to show
-   **Take-off is scene 3 - it hasn't been built yet.** Nothing crashes.
+8. **In the cockpit you press E.** `SceneFader.GoTo("03_Takeoff")` finds scene 3 is in Build
+   Settings, so it loads.
+9. **Scene 3 loads**, in the same cockpit (built fresh by `CockpitKit`, door now shut) at the same
+   spot the take-off zone left you standing. `FlightSequence.Start()` switches off
+   `PlayerController.inputEnabled` (no walking - you're belted in) but leaves `canLook` on (you
+   can still look around), and switches its zone's `Interactable` off so you can't skip ahead.
+10. **Every frame, `FlightSequence.Update()` runs**, alongside everything from step 4: W/S changes
+    `speed` (0 by default until you throttle up - nothing here moves on its own), A/D eases `roll`
+    towards a bank angle, and the up/down arrows ease `pitch` (the nose angle) the same way -
+    `worldY`'s climb rate then ramps up as `pitch` does, rather than jumping the instant a key is
+    pressed, so pulling up visibly raises the nose before the plane actually starts to climb.
+    Banking turns `heading`, which steers which way `speed` scrolls the world. There is no
+    scripted phase to hand off from any more - this runs identically from the very first frame. It
+    moves and re-colours `world` from those numbers, blends the fog purely from the current
+    altitude, and fires a milestone's message the instant its altitude is crossed.
+11. **The leg ends the moment the player's own flying meets the scene's finish condition** - climbed
+    to cruise altitude for take-off, or back down near the ground and slowed off for landing (see
+    `FlightSequence.finishWorldY`/`finishClimbing`/`finishMaxSpeed`, set per scene by
+    `TakeoffBuilder`/`LandingBuilder`). `FlightSequence` switches `inputEnabled` back on and
+    switches the zone back on; the next frame the zone notices you're standing in it (you never
+    left) and shows its prompt - **Press E to begin descent** in scene 3, **Press E to head back to
+    the cabin** in scene 4.
+12. **You press E** in scene 3, and scene 4 loads: steps 9-11 happen again for the descent, starting
+    at cruise and finishing once you've brought it back down and slowed off. **You press E** in
+    scene 4, and `SceneFader.GoTo("02_Cabin")` finds it in Build Settings and loads it - you're back
+    in the cabin, ready to walk to the cockpit and fly again.
+
+Pressing **V** at any point in scenes 3 or 4 swaps between sitting in the cockpit and a
+third-person view from behind the plane: `FlightSequence.HandleViewToggle()` activates whichever
+of `cockpitInterior` or `exteriorPlane` should be visible, and `LateUpdate()` then keeps the
+camera at a chase position worked out every frame from the exterior model's own bounding box (see
+`ComputeExteriorBounds`/`LateUpdate`), so the whole aircraft stays framed however it's banked.
+Pressing **G** toggles the landing gear (`HandleGearToggle()`) by enabling or disabling the
+exterior plane's "Landing Gear" child - nothing raises or lowers it automatically any more, it's
+the player's call entirely.
+
+Flying far enough in one direction loops the world back on itself rather than running out: every
+frame, `WrapWorldLoop()` snaps `scrollX`/`scrollZ` back by twice `FlightLayout.Flight.WorldLoopDistance`
+the moment either passes that distance from the origin, so the same static scenery reappears - a
+deliberate hard cut, not seamless tiling.
 
 ---
 
@@ -152,6 +202,72 @@ Head angle = `sin(t) × sin(0.37 t) × 35°`. Multiplying two sine waves of diff
 mostly-still with occasional glances, which looks less robotic than a steady back-and-forth. Each
 passenger gets a different `phase`.
 
+### `FlightSequence`
+
+Runs scenes 3 and 4, fully manually - there's no scripted phase and no timeline to blend. Its
+starting numbers (`startSpeed`, `startWorldY`, `startGearDown`), its finish condition
+(`finishWorldY`, `finishClimbing`, `finishMaxSpeed`), its fog presets and its flavour messages
+(`milestones`, an array of `FlightMilestone`) are all set by `TakeoffBuilder`/`LandingBuilder`
+before the scene is saved.
+
+Every `Update()`:
+1. Handles the gear toggle (**G**) and the view toggle (**V**) first, and returns early once
+   `finished` is set.
+2. Reads W/S into a throttle change and B into braking, clamping `speed` between 0 and
+   `manualMaxSpeed` - nothing moves it except the player, so the plane just sits still until
+   throttled up. A/D eases `roll` towards a bank angle and the up/down arrows ease `pitch` (the
+   nose angle) towards its own, both with the same `Mathf.Lerp`, so neither snaps to its target
+   instantly. `worldY`'s climb rate is then derived from how far `pitch` has actually come up or
+   down (`pitch / ManualMaxPitchDegrees * manualClimbRate`), not from the raw key press - the nose
+   has to visibly rise or fall before altitude meaningfully changes. No animation curves, timeline
+   asset, lift, drag or stalling anywhere - just throttle, an eased pitch and an eased bank, read
+   every frame.
+3. Turns banking into an actual turn: `heading` accumulates from `roll`, and both `scrollX`/`scrollZ`
+   (not just `scrollX`) and an extra Y-rotation on `world` are driven from it, so banking steers the
+   flight path rather than just tilting the view. `exteriorPlane` gets `pitch`, `heading` and `-roll`
+   applied directly (the mirror image of what `world` gets), so in third person the aircraft's nose
+   visibly rises, falls and swings into its turns rather than just banking on the spot.
+4. Wraps `scrollX`/`scrollZ` back by twice `FlightLayout.Flight.WorldLoopDistance` the instant
+   either passes that distance from the origin (`WrapWorldLoop()`) - the "barrier" that loops the
+   same static scenery back into view instead of ever running out of built terrain.
+5. Moves `world.localPosition`/`localRotation` from `scrollX`/`scrollZ`/`worldY`/`heading`/`roll`
+   plus a small sine-wave wobble for a sense of turbulence, blends the fog purely from the current
+   altitude (`UpdateFog()`), and updates the HUD telemetry line.
+6. Fires each `FlightMilestone`'s message once, the instant its altitude is crossed
+   (`CheckMilestones()`), and calls `Finish()` the moment the player's flying satisfies the finish
+   condition (`ReachedFinish()`) - once, via the `finished` flag, which also holds the world exactly
+   where the player left it rather than resetting anything.
+
+**Views.** `cockpitInterior` and `exteriorPlane` are both built and both present in the saved
+scene; only one is ever active. Pressing **V** flips which one is `SetActive`; in third person,
+`LateUpdate()` then positions the camera every frame from the exterior model's own bounding box
+(captured once in `Start()` by `ComputeExteriorBounds()`, re-projected each frame with
+`TransformPoint`/`TransformDirection` so it stays framed as the plane banks) rather than a fixed
+local offset - nothing about the player or the world changes, so the illusion (world moves, plane
+doesn't) still holds in third person too.
+
+**Gear.** `exteriorPlane` has one child, "Landing Gear", holding every strut and wheel.
+`SetGear(bool)` is one `SetActive` call on that child, triggered only by **G** - nothing raises or
+lowers it automatically, it's entirely the player's decision when to move it. There's no gear on
+the interior cockpit model, so first person shows no visible change - only the message and (in
+third person) the exterior model.
+
+**It never moves the player.** Real flight would mean either driving `PlayerController`'s own
+`CharacterController` through banking, climbing motion (rewriting how it moves), or rotating the
+player's transform (which `PlayerController.Look()` overwrites every frame anyway, fighting it).
+Moving the world instead reads identically from a camera that never moves, and needed no changes
+to how the player works - only splitting "walking" from "looking" into two switches (see
+`PlayerController` above), so you can still look around while `inputEnabled` is off.
+
+**Testing without a keyboard.** `Editor/Playtest.cs` can't press W or the up arrow, so
+`autoFlyForTesting` - set only by `Playtest.StartAutoFly()`, never by a player - swaps the real
+`Input.GetKey` reads in step 2 for synthetic input that climbs or descends flat out towards the
+finish condition, the flight equivalent of `PlayerController.WalkTo`.
+
+`[System.Serializable]` on `FlightMilestone` isn't decorative: without it, Unity's scene serializer
+drops the array silently when the scene is saved, and the built scene's flavour messages would
+just never fire.
+
 ### `FlightLayout`
 
 Not a component: a `static class` of constants. The builders read it to place things, and the
@@ -163,8 +279,8 @@ playtest reads it for its walking route. **Change a number here and rebuild** to
 
 ### `BuildAll`
 Adds the **Tools → Flight Sim** menu using `[MenuItem]`. **Build Scenes** sets a few project
-settings (linear colour space, 8 per-pixel lights, shadows), runs both builders, and writes the
-scene list into Build Settings.
+settings (linear colour space, 8 per-pixel lights, shadows), runs all four builders in order, and
+writes the scene list into Build Settings.
 
 ### `TerminalBuilder` and `CabinBuilder`
 Each one creates an empty scene, calls a series of small functions (`Shell`, `WindowWall`,
@@ -179,10 +295,33 @@ Two ideas worth knowing:
 - **Invisible blockers.** In the cabin, one invisible box covers each side's seats. That one box is
   what keeps you in the aisle, rather than 120 individual seat colliders.
 
+### `CockpitKit`, `TakeoffBuilder` and `LandingBuilder`
+`CockpitKit.Build()` is the cockpit shell shared by scenes 3 and 4: the floor, windows, windscreen,
+instrument panel, thrust levers, pilot seats and a sealed rear wall with a shut door, at a
+standalone local frame (bulkhead at x = 0). It's a second copy of scene 2's cockpit code rather
+than scene 2's reused, because scene 2's opens onto a cabin and these don't - and duplicating it
+left the already-built, already-played scene 2 completely unchanged.
+
+`TakeoffBuilder` and `LandingBuilder` each build that cockpit, build `SharedParts.ExteriorAirliner`
+too (hidden, for third person), build a "World" object (the runway, ground, the control tower and
+a cloud layer from `SharedParts.CloudLayer`) positioned to match their first keyframe, add a
+switched-off zone, and attach a `FlightSequence` with their own keyframe timeline (a plain array
+literal in the builder, the same pattern `TerminalBuilder.DeparturesBoard` uses for its flight
+list - scene-specific content lives in the builder, not in `FlightLayout`) plus which leg of it is
+manual and when the gear moves on its own.
+
 ### `SharedParts`
-The wings, engines, runway and jet bridge, used by both scenes so they match. A wing is a flat box
-rotated by the sweep angle. Its centre is found by rotating "half a wing length sideways" by the
-same angle.
+The wings, engines, runway, jet bridge, cloud layer, exterior plane and control tower, used by
+more than one scene so they match. A wing is a flat box rotated by the sweep angle. Its centre is
+found by rotating "half a wing length sideways" by the same angle. `CloudLayer` scatters
+flattened-sphere "puffs" over a square area using a seeded `System.Random`, so the same clouds
+come back on every rebuild. `ExteriorAirliner` is a simplified rebuild of the plane's outside for
+scenes 3 and 4's third-person view - a separate copy from `TerminalBuilder.Airliner`, so the
+already-approved terminal scene never has to change - with every gear piece parented under one
+child, "Landing Gear", so `FlightSequence` can show or hide the whole group at once. `ATCTower`
+builds one control tower and a couple of ops buildings around its base; called with a different
+position from the terminal and both flight scenes, so it's the same landmark seen from the ground
+and from the air.
 
 ### `Figures`
 A person is a capsule body, box legs and arms, and a head pivot holding a sphere, hair and a nose.
@@ -200,9 +339,13 @@ Helpers that wrap `GameObject.CreatePrimitive`. It also hides a Unity quirk: the
 Materials are **updated in place** rather than recreated, because both scenes share them.
 
 ### `SceneSnapshot` and `Playtest`
-`SceneSnapshot` places a temporary camera at 8 fixed viewpoints and saves each render as a PNG.
-`Playtest` enters play mode and uses the player's autopilot to walk the route. It records any error
-message and fails if the player is stuck, a zone isn't reached, or a scene never loads.
+`SceneSnapshot` places a temporary camera at 12 fixed viewpoints across the four scenes and saves
+each render as a PNG - scenes 3 and 4 only ever at rest, since it never enters play mode and so
+never sees `FlightSequence` move anything. `Playtest` enters play mode and uses the player's
+autopilot to walk the routes in scenes 1 and 2, then - since nothing it presses can speed up
+scenes 3 and 4 - waits for each `FlightSequence` to finish on its own and switch its zone on before
+pressing it. It records any error message and fails if the player is stuck, a zone isn't reached, a
+flight sequence never finishes, or a scene never loads.
 
 ---
 
@@ -220,7 +363,9 @@ message and fails if the player is stuck, a zone isn't reached, or a scene never
 | **Scene management and Build Settings** | `SceneFader`, `BuildAll` |
 | **Materials and shaders**: Standard shader, emission for glowing things, Fade mode for glass | `Prim` |
 | **Lights**: directional (sun), point (ceiling lights) | `SceneKit`, both builders |
-| **Editor scripting**: `[MenuItem]`, `EditorSceneManager` | `BuildAll`, both builders |
+| **Editor scripting**: `[MenuItem]`, `EditorSceneManager` | `BuildAll`, all four builders |
+| **Linear interpolation (Lerp)**: blending smoothly between two values | `FlightSequence` |
+| **Custom serializable structs**: `[System.Serializable]` on a plain struct so Unity can save an array of them | `FlightMilestone` |
 
 ---
 
@@ -245,10 +390,47 @@ box check is one short function with no hidden requirements.
 `SceneFader` fades the screen to black with a coroutine, then calls `SceneManager.LoadScene`. The
 new scene has its own fader, which starts black and fades in.
 
-**What happens if you press take-off, since scene 3 doesn't exist?**
-The fader asks `Application.CanStreamedLevelBeLoaded("03_Takeoff")`. It returns false because scene
-3 isn't in Build Settings, so a message is shown instead of loading. Once scene 3 is built and added,
-the same button works without changing any code.
+**What happens when you press take-off?**
+The fader asks `Application.CanStreamedLevelBeLoaded("03_Takeoff")`. It's true - scene 3 is in
+Build Settings - so it fades out and loads it.
+
+**What happens at the very end, after landing?**
+The end-of-flight zone's `sceneToLoad` is `FlightLayout.CabinScene`, a real scene in Build
+Settings, so the fader fades out and loads it like any other scene change - you're back in the
+cabin. (Before scene 4 had somewhere to send you, its zone used an empty `sceneToLoad`, which
+`Application.CanStreamedLevelBeLoaded` can never find, to show a "Flight complete" message instead
+- the terminal's kiosk and cafe zones still use that trick today, for a one-line reply that isn't
+a scene change.)
+
+**How does the plane actually fly in scenes 3 and 4, without a flight model?**
+It doesn't move at all - `FlightSequence` moves everything *else*. "World" (the ground, the
+runway, the clouds) slides and drops relative to a cockpit that stays exactly where it was built,
+which looks identical to the plane moving from a camera that never does. The player's own W/S,
+up/down arrow and A/D input drives `speed`, `pitch` and `roll` every frame, from the moment the
+scene starts - `pitch` and `roll` ease towards their target the same way, and `worldY`'s climb
+rate follows how far `pitch` has actually eased rather than jumping instantly. It's still not a
+flight model (no lift, drag or stalling), just a few numbers read straight from the keyboard and
+turned into how fast, and in which direction, "World" moves.
+
+**How do you switch to third person, if the plane never actually moves?**
+It doesn't need to. `SharedParts.ExteriorAirliner` builds a second, simplified copy of the plane's
+outside at the same spot the cockpit sits, built once and left hidden. Pressing V swaps which one
+is active (`cockpitInterior` or `exteriorPlane`) - `FlightSequence.LateUpdate()` then positions the
+camera every frame from the exterior model's own bounding box, measured once in `Start()`, so the
+whole aircraft always stays framed however it's pitched, banked or turned, rather than sitting at
+one fixed offset. Since "World" already does all the moving, the exterior view keeps working
+exactly the same way, just watched from further back.
+
+**Why move the world instead of the plane?**
+`PlayerController` already owns the player's position and rotation every frame (`Look()` sets
+`transform.rotation` unconditionally). Making the plane climb or bank would mean either fighting
+that every frame or rewriting how the player moves. Moving the backdrop needed no changes to
+`PlayerController` beyond one new switch (see below).
+
+**Why can I still look around during take-off and landing, if I can't walk?**
+`PlayerController` has two separate switches: `inputEnabled` (WASD) and `canLook` (the mouse).
+`FlightSequence` only turns off `inputEnabled`, so the camera still follows the mouse while you're
+"strapped in".
 
 **Why were the scenes made by code instead of dragging objects in?**
 It's repeatable (a rebuild always gives the same scene), every measurement is in one file
@@ -277,9 +459,11 @@ One invisible box collider covers all the seats on each side. The gap between th
 aisle, 0.62 m wide, and the player is 0.5 m wide.
 
 **How do you know it works?**
-The Playtest tool plays the game by itself: it walks to the gate, boards, walks the aisle, enters
-the cockpit and presses take-off. It fails if there's any error, if the player gets stuck, or if a
-scene doesn't load. The Console also logs each step with a tag (`[PLAYER]`, `[INTERACT]`, `[SCENE]`).
+The Playtest tool plays the whole game by itself: it walks to the gate, boards, walks the aisle,
+enters the cockpit, takes off, waits for the climb-to-cruise sequence to finish, begins descent,
+waits for the landing sequence to finish, and ends the flight. It fails if there's any error, if
+the player gets stuck, if a flight sequence never finishes, or if a scene doesn't load. The Console
+also logs each step with a tag (`[PLAYER]`, `[INTERACT]`, `[SCENE]`, `[FLIGHT]`).
 
 ---
 
@@ -288,8 +472,18 @@ scene doesn't load. The Console also logs each step with a tag (`[PLAYER]`, `[IN
 | To… | Change… then **Tools → Flight Sim → Build Scenes** |
 |---|---|
 | Move the plane outside the terminal | `FlightLayout.Terminal.PlaneCentre` |
-| Change where you start | `PlayerSpawn` / `PlayerSpawnYaw` in `Terminal` or `Cabin` |
+| Change where you start | `PlayerSpawn` / `PlayerSpawnYaw` in `Terminal`, `Cabin` or `Flight` |
 | Add seat rows | `FlightLayout.Cabin.Rows` (also move `RearWallX` back 0.8 m per row) |
 | Make the gate zone bigger | `FlightLayout.Terminal.BoardingZoneSize` |
-| Change the prompt text | the `SceneKit.Zone(...)` call in `TerminalBuilder.Build` or `CabinBuilder.Build` |
+| Change the prompt text | the `SceneKit.Zone(...)` call in the relevant builder's `Build` |
 | Walk faster | `walkSpeed` on the Player's `PlayerController` (also fine to change in the Inspector while testing) |
+| Make take-off or landing need more or less altitude change | `seq.finishWorldY` in `TakeoffBuilder.Build()` / `LandingBuilder.Build()` |
+| Require slowing down more or less before landing counts as finished | `seq.finishMaxSpeed` in `LandingBuilder.Build()` |
+| Change what a flight sequence says, or at what altitude | the `worldY` and `message` on a `FlightMilestone` in the same two methods |
+| Make the climb/descent feel steeper | `manualClimbRate` on the `FlightSequence` component |
+| Add turbulence, or calm it down | `FlightSequence.turbulenceDegrees` on the "Game Systems" object |
+| Make manual throttle, climb or bank more or less responsive | `manualThrottleRate`, `manualClimbRate`, or the `18f` bank-angle constant in `FlightSequence.Update()` |
+| Change how far you can fly before the world loops | `FlightLayout.Flight.WorldLoopDistance` |
+| Move the third-person camera | `FlightLayout.Flight.ThirdPersonViewDir` / `ThirdPersonFramingFactor` |
+| Move the control tower, or add it to a new scene | `SharedParts.ATCTower(parent, position)` - called once each from `TerminalBuilder.Ground`, `TakeoffBuilder.BuildWorld`, `LandingBuilder.BuildWorld` |
+| Add or change a terminal flavour zone (kiosk, cafe) | `TerminalBuilder.Kiosk` / `TerminalBuilder.Cafe` - `SceneKit.Zone(..., "", "reply text")` never changes scene |

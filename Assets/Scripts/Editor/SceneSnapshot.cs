@@ -41,7 +41,16 @@ namespace FlightSim.Build
             new View(FlightLayout.CabinScene, "2a_spawn",   new Vector3(4.6f, 1.65f, -0.9f), new Vector3(4f, 68f, 0f)),
             new View(FlightLayout.CabinScene, "2b_aisle",   new Vector3(5.2f, 1.65f, 0f),    new Vector3(6f, -90f, 0f)),
             new View(FlightLayout.CabinScene, "2c_cockpit", new Vector3(7.4f, 1.6f, 0f),     new Vector3(10f, 90f, 0f)),
-            new View(FlightLayout.CabinScene, "2d_window",  new Vector3(-0.6f, 1.7f, -0.1f), new Vector3(18f, -155f, 0f))
+            new View(FlightLayout.CabinScene, "2d_window",  new Vector3(-0.6f, 1.7f, -0.1f), new Vector3(18f, -155f, 0f)),
+
+            // Scene 3: the same cockpit, at rest on the runway (the state its saved scene starts
+            // in - see TakeoffBuilder). No play mode, so no scrolling ground or fog blend to see.
+            new View(FlightLayout.TakeoffScene, "3a_cockpit",    new Vector3(0.6f, 1.6f, 0f), new Vector3(10f, 90f, 0f)),
+            new View(FlightLayout.TakeoffScene, "3b_windscreen", new Vector3(2.0f, 1.55f, 0f), new Vector3(8f, 90f, 0f)),
+
+            // Scene 4: the same cockpit again, at rest at its starting (cruise) keyframe.
+            new View(FlightLayout.LandingScene, "4a_cockpit",    new Vector3(0.6f, 1.6f, 0f), new Vector3(10f, 90f, 0f)),
+            new View(FlightLayout.LandingScene, "4b_windscreen", new Vector3(2.0f, 1.55f, 0f), new Vector3(8f, 90f, 0f))
         };
 
         [MenuItem("Tools/Flight Sim/Snapshot Scenes", priority = 60)]

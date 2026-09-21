@@ -132,8 +132,11 @@ namespace FlightSim.Build
             return pc;
         }
 
-        /// <summary>One object holding the HUD and the fader for this scene.</summary>
-        public static void GameSystems(string title, string subtitle)
+        /// <summary>
+        /// One object holding the HUD and the fader for this scene. Returns the object so a
+        /// builder can attach more systems to it - scenes 3 and 4 add a FlightSequence.
+        /// </summary>
+        public static GameObject GameSystems(string title, string subtitle)
         {
             var go = new GameObject("Game Systems");
 
@@ -142,6 +145,7 @@ namespace FlightSim.Build
             hud.subtitle = subtitle;
 
             go.AddComponent<SceneFader>();
+            return go;
         }
 
         /// <summary>A walk-up-and-press-E zone that loads a scene.</summary>

@@ -8,15 +8,24 @@ using UnityEngine.SceneManagement;
 namespace FlightSim.Build
 {
     /// <summary>
-    /// Plays the game by itself, start to finish, and fails loudly if anything goes wrong.
+    /// Plays the whole game by itself, start to finish, and fails loudly if anything goes wrong.
     ///
     /// It presses Play on scene 1 and walks the player (with PlayerController's autopilot) to
     /// the gate, which also proves the walls and seats leave a way through. Then it boards. In
-    /// the cabin it walks down the aisle and into the cockpit and presses take-off, and checks
-    /// that the "scene 3 isn't built yet" message appears rather than an error.
+    /// the cabin it walks down the aisle and into the cockpit and presses take-off. From there
+    /// scenes 3 and 4 are flown entirely by the player (FlightSequence takes no automatic control
+    /// of its own any more), so the playtest can't just leave the plane alone the way it used to -
+    /// instead, the moment each flight scene loads, it sets FlightSequence.autoFlyForTesting on
+    /// the scene's sequence, a testing-only autopilot (the flight equivalent of PlayerController's
+    /// WalkTo - a player never triggers either one) that climbs or descends the plane on its own
+    /// until the scene's finish condition is met. The playtest then just waits for each zone to
+    /// switch on - proof the sequence reached its finish condition - and presses it. Landing's
+    /// zone leads back into the cabin rather than ending the game, so the last thing the playtest
+    /// checks is that the cabin reloads.
     ///
     /// It FAILS if there is any runtime error, if the player gets stuck, if a zone can't be
-    /// reached, or if a scene never loads. Screenshots land in Playtest/.
+    /// reached, if a flight sequence never finishes, or if a scene never loads. Screenshots land
+    /// in Playtest/.
     ///
     /// Domain reload is switched off for the run, otherwise entering play mode would wipe the
     /// static variables that remember how far the test has got.
@@ -24,11 +33,18 @@ namespace FlightSim.Build
     public static class Playtest
     {
         const string OutputDir = "Playtest";
-        const float GiveUpSeconds = 180f;            // game time
-        const float RealTimeLimitSeconds = 1500f;    // wall-clock safety net
+        const float GiveUpSeconds = 320f;             // game time - long enough for both flight sequences plus their manual legs
+        const float RealTimeLimitSeconds = 1500f;     // wall-clock safety net
         const float StuckSeconds = 25f;
 
-        enum Phase { WaitForTerminal, WalkTerminal, WaitForCabin, WalkCabin, WaitForMessage }
+        enum Phase
+        {
+            WaitForTerminal, WalkTerminal,
+            WaitForCabin, WalkCabin,
+            WaitForTakeoff, WaitForTakeoffZone,
+            WaitForLanding, WaitForLandingZone,
+            WaitForReturnToCabin
+        }
 
         static Phase phase;
         static int waypoint;
@@ -142,23 +158,88 @@ namespace FlightSim.Build
                     if (Walk(FlightLayout.Cabin.PlaytestRoute, "2", now))
                     {
                         Capture("2_in_cockpit");
-                        if (UseZone("take-off")) Next(Phase.WaitForMessage, now);
+                        if (UseZone("take-off")) Next(Phase.WaitForTakeoff, now);
                     }
                     break;
 
-                case Phase.WaitForMessage:
-                    var hud = PromptHUD.Instance;
-                    if (hud != null && hud.CurrentMessage != null && hud.CurrentMessage.Contains("scene 3"))
+                case Phase.WaitForTakeoff:
+                    if (active == FlightLayout.TakeoffScene && Player() != null && now - phaseStart > 2f)
                     {
-                        Debug.Log("[Playtest] Take-off showed: \"" + hud.CurrentMessage + "\"");
+                        Capture("3_start");
+                        StartAutoFly();
+                        Next(Phase.WaitForTakeoffZone, now);
+                    }
+                    else if (now - phaseStart > 15f)
+                    {
+                        Fail("Pressed take-off, but the take-off scene never loaded");
+                    }
+                    break;
+
+                // The flight is fully manual now, so StartAutoFly() (called above) has already
+                // switched the scene's FlightSequence into its testing-only autopilot; the
+                // playtest just waits for its zone to switch on (the sign the sequence reached its
+                // finish condition) and presses it.
+                case Phase.WaitForTakeoffZone:
+                    if (PromptReady())
+                    {
+                        Capture("3_cruise");
+                        if (UseZone("descent")) Next(Phase.WaitForLanding, now);
+                    }
+                    else if (now - phaseStart > 45f)
+                    {
+                        Fail("FlightSequence in the take-off scene never finished and switched its zone on");
+                    }
+                    break;
+
+                case Phase.WaitForLanding:
+                    if (active == FlightLayout.LandingScene && Player() != null && now - phaseStart > 2f)
+                    {
+                        Capture("4_start");
+                        StartAutoFly();
+                        Next(Phase.WaitForLandingZone, now);
+                    }
+                    else if (now - phaseStart > 15f)
+                    {
+                        Fail("Pressed 'begin descent', but the landing scene never loaded");
+                    }
+                    break;
+
+                // See the comment on WaitForTakeoffZone - StartAutoFly() above already has this
+                // scene's FlightSequence flying itself down towards its finish condition.
+                case Phase.WaitForLandingZone:
+                    if (PromptReady())
+                    {
+                        Capture("4_parked");
+                        if (UseZone("end of flight")) Next(Phase.WaitForReturnToCabin, now);
+                    }
+                    else if (now - phaseStart > 65f)
+                    {
+                        Fail("FlightSequence in the landing scene never finished and switched its zone on");
+                    }
+                    break;
+
+                // Landing's end zone loads the cabin again rather than ending the game - the same
+                // check as WaitForCabin, just reached from the other direction.
+                case Phase.WaitForReturnToCabin:
+                    if (active == FlightLayout.CabinScene && Player() != null && now - phaseStart > 2.5f)
+                    {
+                        Capture("5_back_in_cabin");
+                        Debug.Log("[Playtest] Landed and back in the cabin");
                         Finish();
                     }
-                    else if (now - phaseStart > 5f)
+                    else if (now - phaseStart > 15f)
                     {
-                        Fail("Pressed take-off, but the 'scene 3 not built yet' message never appeared");
+                        Fail("Pressed the end-of-flight zone, but the cabin scene never reloaded");
                     }
                     break;
             }
+        }
+
+        /// <summary>True once a zone's Interactable has switched on and the player - already standing in it - is showing its prompt.</summary>
+        static bool PromptReady()
+        {
+            var hud = PromptHUD.Instance;
+            return hud != null && hud.CurrentPrompt != null;
         }
 
         static void Next(Phase p, float now)
@@ -172,6 +253,23 @@ namespace FlightSim.Build
         static PlayerController Player()
         {
             return Object.FindFirstObjectByType<PlayerController>();
+        }
+
+        /// <summary>
+        /// Switches on the current scene's testing-only flight autopilot (see
+        /// FlightSequence.autoFlyForTesting) so a fully-manual flight scene still reaches its
+        /// finish condition without a keyboard. Called once, right when scene 3 or 4 loads.
+        /// </summary>
+        static void StartAutoFly()
+        {
+            var seq = Object.FindFirstObjectByType<FlightSequence>();
+            if (seq == null)
+            {
+                Fail("Reached the flight scene but it has no FlightSequence to fly it");
+                return;
+            }
+
+            seq.autoFlyForTesting = true;
         }
 
         /// <summary>Walks the route one point at a time. Returns true once the last point is reached.</summary>
@@ -268,7 +366,7 @@ namespace FlightSim.Build
             }
             else
             {
-                Debug.Log("[Playtest] PASSED - boarded, walked the cabin, reached the cockpit, no errors.");
+                Debug.Log("[Playtest] PASSED - boarded, flew, landed, and reached the end of the flight, no errors.");
             }
 
             EditorApplication.ExitPlaymode();

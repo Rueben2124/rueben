@@ -29,7 +29,11 @@ namespace FlightSim
         string message;
         float messageUntil;
 
-        GUIStyle promptStyle, messageStyle, titleStyle, subtitleStyle, hintStyle;
+        // A live instrument readout (speed, altitude, heading...) that FlightSequence keeps
+        // updated every frame during scenes 3 and 4, rather than a one-off timed message.
+        string telemetry;
+
+        GUIStyle promptStyle, messageStyle, titleStyle, subtitleStyle, hintStyle, telemetryStyle;
         Texture2D white;
 
         /// <summary>The prompt on screen right now, or null.</summary>
@@ -70,6 +74,17 @@ namespace FlightSim
             message = text;
             messageUntil = Time.time + seconds;
             Debug.Log("[HUD] " + text);
+        }
+
+        /// <summary>
+        /// Sets the live instrument line along the bottom of the screen - speed, altitude,
+        /// heading and so on. Call every frame with the current numbers; null or empty hides it.
+        /// Unlike ShowMessage this isn't logged or timed out, since it's meant to update
+        /// continuously rather than announce a single event.
+        /// </summary>
+        public void SetTelemetry(string text)
+        {
+            telemetry = text;
         }
 
         void OnGUI()
@@ -113,6 +128,14 @@ namespace FlightSim
                 DrawBox(box, new Color(0.05f, 0.1f, 0.2f, 0.8f));
                 GUI.Label(box, CurrentMessage, messageStyle);
             }
+
+            // The live instrument line, bottom centre, clear of the "Press E" prompt above it.
+            if (!string.IsNullOrEmpty(telemetry))
+            {
+                var box = new Rect(w / 2f - h * 0.46f, h - h * 0.06f, h * 0.92f, h * 0.045f);
+                DrawBox(box, new Color(0f, 0f, 0f, 0.55f));
+                GUI.Label(box, telemetry, telemetryStyle);
+            }
         }
 
         void DrawBox(Rect r, Color c)
@@ -137,6 +160,7 @@ namespace FlightSim
                 hintStyle = MakeStyle(FontStyle.Normal);
                 hintStyle.alignment = TextAnchor.MiddleLeft;
                 hintStyle.padding = new RectOffset(10, 10, 0, 0);
+                telemetryStyle = MakeStyle(FontStyle.Bold);
             }
 
             promptStyle.fontSize = unit;
@@ -144,6 +168,7 @@ namespace FlightSim
             titleStyle.fontSize = unit * 2;
             subtitleStyle.fontSize = unit;
             hintStyle.fontSize = Mathf.RoundToInt(unit * 0.7f);
+            telemetryStyle.fontSize = Mathf.RoundToInt(unit * 0.75f);
         }
 
         static GUIStyle MakeStyle(FontStyle fontStyle)

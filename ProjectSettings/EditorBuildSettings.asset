@@ -11,5 +11,11 @@ EditorBuildSettings:
   - enabled: 1
     path: Assets/Scenes/02_Cabin.unity
     guid: 83fadd3f751837d4baa3b9a376e46f10
+  - enabled: 1
+    path: Assets/Scenes/03_Takeoff.unity
+    guid: b13963387ee629c49a4b4b6e2078a271
+  - enabled: 1
+    path: Assets/Scenes/04_Landing.unity
+    guid: b7f289be772dbe54ab3454dbfecad8c8
   m_configObjects: {}
   m_UseUCBPForAssetBundles: 0
