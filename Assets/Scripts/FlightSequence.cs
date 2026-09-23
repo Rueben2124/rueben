@@ -110,10 +110,11 @@ namespace FlightSim
     /// since you're strapped in. In third person the camera stops following the mouse altogether -
     /// see LateUpdate - and instead chases a point worked out from the exterior model's own
     /// bounding box (behind, above and slightly to one side of it - see
-    /// FlightLayout.Flight.ThirdPersonViewDir), smoothly (cameraPositionSmoothTime/
-    /// cameraRotationSmoothSpeed) rather than snapping straight to it every frame, so panning and
-    /// turning read as a camera chasing the aircraft rather than being welded to it. Because that
-    /// target point is derived from exteriorPlane's own current rotation every frame (not from any
+    /// FlightLayout.Flight.ThirdPersonViewDir), lightly smoothed (cameraPositionSmoothTime/
+    /// cameraRotationSmoothSpeed, both kept small by default) rather than snapping straight to it
+    /// every frame - just enough to file off single-frame pops, not enough to visibly trail behind,
+    /// so the camera still reads as rigidly attached to the plane rather than floating after it.
+    /// Because that target point is derived from exteriorPlane's own current rotation every frame (not from any
     /// separate camera input), the camera never turns on its own - A/D bank and turn the aircraft
     /// (see the coordinated-turn block in Update()), and the camera only ever follows where the
     /// tail ends up. Both walking and mouse-driven first-person look come back once the finish
@@ -198,10 +199,10 @@ namespace FlightSim
         public Transform cockpitInterior;
         [Tooltip("The exterior plane model, hidden in first person and shown in third. Expects a child called 'Landing Gear'. Its bounding box is measured once in Start() and used to frame the third-person chase camera - see LateUpdate.")]
         public Transform exteriorPlane;
-        [Tooltip("Roughly how long, in seconds, the third-person chase camera's position takes to catch up to where it's chasing (Vector3.SmoothDamp) - bigger numbers lag further behind and feel floatier, 0 snaps instantly every frame.")]
-        public float cameraPositionSmoothTime = 0.15f;
-        [Tooltip("How quickly the third-person chase camera's rotation catches up to the direction it should be looking (Quaternion.Slerp, framerate-independent) - bigger numbers turn to match faster, smaller numbers lag and feel floatier.")]
-        public float cameraRotationSmoothSpeed = 6f;
+        [Tooltip("Roughly how long, in seconds, the third-person chase camera's position takes to catch up to where it's chasing (Vector3.SmoothDamp) - bigger numbers lag further behind and feel floatier/disconnected, 0 snaps instantly every frame. Kept small by default so the camera reads as rigidly attached to the plane, just with the single-frame pop filed off.")]
+        public float cameraPositionSmoothTime = 0.04f;
+        [Tooltip("How quickly the third-person chase camera's rotation catches up to the direction it should be looking (Quaternion.Slerp, framerate-independent) - bigger numbers turn to match faster and feel more rigidly attached, smaller numbers lag and feel floaty/disconnected.")]
+        public float cameraRotationSmoothSpeed = 18f;
 
         [Header("Automated testing")]
         [Tooltip("Set only by Editor/Playtest.cs - the flight equivalent of PlayerController.WalkTo. A player never sets this. While true, throttle and climb are driven towards the finish condition on their own instead of reading Input, so the automated end-to-end test can still fly a fully manual scene without a keyboard.")]
