@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<!--
+  LawSync - Login page (Week 1: plain HTML)
+
+  Every web page has the same basic skeleton:
+    <!DOCTYPE html>  -> tells the browser "this is modern HTML5"
+    <html>           -> the root element; everything lives inside it
+      <head>         -> information ABOUT the page (title, styles) - not shown on screen
+      <body>         -> everything the user actually SEES
+
+  Try this: open this file in a browser, then delete the <link> line below
+  and refresh. You'll see the page still works - CSS only changes how it looks.
+-->
+<html lang="en">
+<head>
+  <!-- Character set: lets the page show any letter or symbol correctly -->
+  <meta charset="UTF-8">
+
+  <!-- Makes the page scale properly on phones instead of looking zoomed-out -->
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+  <!-- The text shown in the browser tab -->
+  <title>Log in · LawSync</title>
+
+  <!-- Connects our stylesheet (the "looks") to this page (the "structure") -->
+  <link rel="stylesheet" href="style.css">
+</head>
+
+<body>
+  <!--
+    <main> holds the main content of the page.
+    Using meaningful tags like <main>, <header>, <form> instead of plain <div>s
+    is called "semantic HTML". It helps screen readers and search engines.
+  -->
+  <main class="login-page">
+
+    <!-- Left side: brand panel (hidden on small phones by the CSS) -->
+    <section class="brand-panel" aria-hidden="true">
+      <p class="brand-logo">⚖ LawSync</p>
+      <h2 class="brand-tagline">Your cases, documents and deadlines, in one place.</h2>
+      <p class="brand-note">AI-assisted legal research and case management.</p>
+    </section>
+
+    <!-- Right side: the actual login form -->
+    <section class="form-panel">
+      <header>
+        <!-- There should be exactly ONE <h1> per page: the main heading -->
+        <h1>Welcome back</h1>
+        <p class="subtitle">Log in to your LawSync account</p>
+      </header>
+
+      <!--
+        <form> groups inputs together so they can be sent somewhere.
+          action = WHERE the data goes (later: Person 2's login API)
+          method = HOW it's sent. "post" keeps the password out of the URL.
+        For now action="#" means "go nowhere" - we have no backend yet.
+      -->
+      <form class="login-form" action="#" method="post">
+
+        <!--
+          Each input gets a <label>. The label's "for" must match the input's "id".
+          That link means clicking the label focuses the input, and screen
+          readers read the label aloud. Never skip labels!
+        -->
+        <div class="field">
+          <label for="email">Email address</label>
+          <!--
+            type="email"     -> browser checks it looks like an email
+            name="email"     -> the key this value is sent under to the server
+            required         -> form won't submit if it's empty
+            autocomplete     -> lets password managers fill it in
+          -->
+          <input
+            type="email"
+            id="email"
+            name="email"
+            placeholder="you@lawfirm.com"
+            autocomplete="email"
+            required
+          >
+        </div>
+
+        <div class="field">
+          <div class="field-row">
+            <label for="password">Password</label>
+            <!-- <a> is a link. href="#" is a placeholder until that page exists -->
+            <a href="#" class="small-link">Forgot password?</a>
+          </div>
+          <!-- type="password" hides what you type behind dots -->
+          <input
+            type="password"
+            id="password"
+            name="password"
+            placeholder="Enter your password"
+            autocomplete="current-password"
+            minlength="8"
+            required
+          >
+        </div>
+
+        <!-- A checkbox: the <input> goes INSIDE the label so the whole line is clickable -->
+        <label class="checkbox">
+          <input type="checkbox" name="remember">
+          Keep me logged in
+        </label>
+
+        <!-- type="submit" makes this button send the form -->
+        <button type="submit" class="btn-primary">Log in</button>
+      </form>
+
+      <p class="signup-text">
+        New to LawSync? <a href="#">Create an account</a>
+      </p>
+    </section>
+
+  </main>
+</body>
+</html>

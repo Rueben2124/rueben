@@ -1,0 +1,196 @@
+/*
+  LawSync - Login page styles
+
+  CSS works in "rules":   selector { property: value; }
+    .login-page   -> selects elements with class="login-page"
+    h1            -> selects every <h1> tag
+    #email        -> selects the element with id="email"
+
+  Learn the HTML first; come back to this file once the structure makes sense.
+*/
+
+/* ---------- 1. Variables: define colours once, reuse everywhere ---------- */
+:root {
+  --navy: #14213d;        /* main brand colour - serious, trustworthy */
+  --navy-light: #1f3264;
+  --gold: #c9a227;        /* accent colour - like a legal seal */
+  --text: #1f2933;
+  --muted: #61707f;
+  --border: #d4dae1;
+  --background: #f5f6f8;
+  --white: #ffffff;
+  --radius: 8px;
+}
+
+/* ---------- 2. Reset: make every browser start from the same place ---------- */
+* {
+  box-sizing: border-box;  /* width includes padding + border - much easier maths */
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color: var(--text);
+  background: var(--background);
+  line-height: 1.5;
+}
+
+/* ---------- 3. Page layout: two columns side by side ---------- */
+.login-page {
+  display: flex;           /* flexbox puts children in a row */
+  min-height: 100vh;       /* at least the full height of the screen */
+}
+
+/* ---------- 4. Left brand panel ---------- */
+.brand-panel {
+  flex: 1;                 /* take up half the space */
+  background: linear-gradient(160deg, var(--navy), var(--navy-light));
+  color: var(--white);
+  padding: 48px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.brand-logo {
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 1.5rem;
+  font-weight: bold;
+  color: var(--gold);
+}
+
+.brand-tagline {
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 2.25rem;
+  font-weight: normal;
+  line-height: 1.25;
+  max-width: 420px;
+}
+
+.brand-note {
+  color: #b8c2d6;
+  font-size: 0.9rem;
+}
+
+/* ---------- 5. Right form panel ---------- */
+.form-panel {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 48px;
+  max-width: 520px;
+  margin: 0 auto;
+  width: 100%;
+}
+
+h1 {
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 2rem;
+  color: var(--navy);
+}
+
+.subtitle {
+  color: var(--muted);
+  margin-bottom: 32px;
+}
+
+/* ---------- 6. The form ---------- */
+.login-form {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;               /* space between each field */
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.field-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+}
+
+label {
+  font-weight: 600;
+  font-size: 0.9rem;
+}
+
+input[type="email"],
+input[type="password"] {
+  padding: 12px 14px;
+  font-size: 1rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--white);
+}
+
+/* :focus = when the user clicks or tabs into the input */
+input:focus {
+  outline: none;
+  border-color: var(--navy);
+  box-shadow: 0 0 0 3px rgba(20, 33, 61, 0.15);
+}
+
+.checkbox {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: normal;
+  cursor: pointer;
+}
+
+.checkbox input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--navy);
+}
+
+.btn-primary {
+  padding: 13px;
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--white);
+  background: var(--navy);
+  border: none;
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+
+/* :hover = when the mouse is over the button */
+.btn-primary:hover {
+  background: var(--navy-light);
+}
+
+/* ---------- 7. Links ---------- */
+a {
+  color: var(--navy);
+  font-weight: 600;
+}
+
+.small-link {
+  font-size: 0.85rem;
+  font-weight: normal;
+}
+
+.signup-text {
+  margin-top: 24px;
+  text-align: center;
+  color: var(--muted);
+}
+
+/* ---------- 8. Responsive: on narrow screens, hide the brand panel ---------- */
+/* A "media query" applies these rules only when the screen is 800px wide or less */
+@media (max-width: 800px) {
+  .brand-panel {
+    display: none;
+  }
+
+  .form-panel {
+    padding: 32px 24px;
+  }
+}
