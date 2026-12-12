@@ -14,10 +14,38 @@ const FX_DEFS = {
   "ADBE Easy Levels2": [["Channel:",1],["Histogram",0],["Input Black",0],["Input White",1],["Gamma",1],["Output Black",0],["Output White",1]],
   "ADBE Color Balance 2": [["Shadow Red Balance",0],["Shadow Green Balance",0],["Shadow Blue Balance",0],["Midtone Red Balance",0],["Midtone Green Balance",0],["Midtone Blue Balance",0],["Highlight Red Balance",0],["Highlight Green Balance",0],["Highlight Blue Balance",0],["Preserve Luminosity",0]],
   "ADBE Vibrance": [["Vibrance",0],["Saturation",0]],
+  "ADBE HUE SATURATION": [["Channel Control",1],["Channel Range",0],["Master Hue",0],["Master Saturation",0],["Master Lightness",0]],
+  "ADBE Apply Color LUT2": [["Choose LUT...",0]],
+  // only the English display name works for the upscaler here, to exercise that fallback
+  "Detail-preserving Upscale": [["Scale",100],["Fit To Comp Width",0],["Fit To Comp Height",0],["Alpha",1],["Detail",10],["Reduce Noise",0]],
 };
+const DISPLAY_TO_MN = { "Levels": "ADBE Easy Levels2", "Channel Mixer": "ADBE CHANNEL MIXER", "Color Balance": "ADBE Color Balance 2",
+  "Vibrance": "ADBE Vibrance", "Hue/Saturation": "ADBE HUE SATURATION", "Apply Color LUT": "ADBE Apply Color LUT2" };
+// Files the script writes, and the .cube a user would pick in AE's file box.
+const files = {}; let lastCube = null;
+function parseCube(text) {
+  const lines = text.split("\n"); let N = 0; const data = [];
+  for (const l of lines) {
+    if (l.startsWith("LUT_3D_SIZE")) N = parseInt(l.split(" ")[1], 10);
+    else if (/^[\d.]+ [\d.]+ [\d.]+$/.test(l)) data.push(...l.split(" ").map(Number));
+  }
+  if (data.length !== N * N * N * 3) throw new Error("bad cube: " + data.length + " values for size " + N);
+  return { size: N, data };
+}
+function lutLookup(lut, rgb) {   // trilinear, written independently of the script's sampleLut
+  const N = lut.size, m = N - 1, p = rgb.map(v => Math.min(Math.floor(clamp01(v) * m), m - 1)), f = rgb.map((v, c) => clamp01(v) * m - p[c]);
+  const out = [0, 0, 0];
+  for (let db = 0; db < 2; db++) for (let dg = 0; dg < 2; dg++) for (let dr = 0; dr < 2; dr++) {
+    const w = (dr ? f[0] : 1 - f[0]) * (dg ? f[1] : 1 - f[1]) * (db ? f[2] : 1 - f[2]);
+    const i = (((p[2] + db) * N + p[1] + dg) * N + p[0] + dr) * 3;
+    for (let c = 0; c < 3; c++) out[c] += w * lut.data[i + c];
+  }
+  return out;
+}
 class Prop { constructor(name, v) { this.name = name; this.value = v; } setValue(v) { this.value = v; } }
 class Effect {
-  constructor(parade, mn) { this.parade = parade; this.matchName = mn; this.name = mn; this.props = FX_DEFS[mn].map(([n, v]) => new Prop(n, v)); }
+  constructor(parade, mn) { this.parade = parade; this.matchName = mn; this.name = mn; this.props = FX_DEFS[mn].map(([n, v]) => new Prop(n, v));
+    if (mn === "ADBE Apply Color LUT2") { this.lut = (lastCube && !cancelLutDialog) ? parseCube(files[lastCube]) : null; } }
   get numProperties() { return this.props.length; }
   property(k) { // match names deliberately unsupported here, to exercise the name / index fallback
     if (typeof k === "number") return this.props[k - 1] || null;
@@ -30,8 +58,8 @@ class Parade {
   constructor() { this.list = []; }
   get numProperties() { return this.list.length; }
   property(k) { return typeof k === "number" ? this.list[k - 1] : this.list.find(e => e.name === k) || null; }
-  canAddProperty(mn) { return !!FX_DEFS[mn]; }
-  addProperty(mn) { const e = new Effect(this, mn); this.list.push(e); return e; }
+  canAddProperty(mn) { mn = DISPLAY_TO_MN[mn] || mn; return !!FX_DEFS[mn] && !disabledFx.has(mn); }
+  addProperty(mn) { mn = DISPLAY_TO_MN[mn] || mn; if (!this.canAddProperty(mn)) throw new Error("can't add " + mn); const e = new Effect(this, mn); this.list.push(e); return e; }
 }
 // How the simulated effects behave (strengths unknown to the script on purpose).
 function applyEffects(rgb, parade) {
@@ -48,6 +76,10 @@ function applyEffects(rgb, parade) {
       o = o.map(clamp01);
     } else if (e.matchName === "ADBE Vibrance") {
       const l = luma(...o); o = o.map(v => clamp01(l + (v - l) * (1 + e.v("Saturation") / 100)));
+    } else if (e.matchName === "ADBE HUE SATURATION") {
+      const l = luma(...o); o = o.map(v => clamp01(l + (v - l) * (1 + 0.8 * e.v("Master Saturation") / 100)));
+    } else if (e.matchName === "ADBE Apply Color LUT2") {
+      if (e.lut) o = lutLookup(e.lut, o);
     }
   }
   return o;
@@ -68,7 +100,8 @@ class AVLayer {
     this.inPoint = 0; this.outPoint = comp.duration; this.startTime = 0; this.enabled = true; this.guideLayer = false;
     this.adjustmentLayer = false; this.selected = false; this.label = 0; this.parade = new Parade(); this.source = null; }
   get index() { return this.comp.list.indexOf(this) + 1; }
-  property(k) { if (k === "ADBE Effect Parade") return this.parade; if (k === "ADBE Text Properties") return this.textProps; return null; }
+  property(k) { if (k === "ADBE Effect Parade") return this.parade; if (k === "ADBE Text Properties") return this.textProps;
+    if (k === "ADBE Transform Group") { const self = this; return { property: n => n === "ADBE Scale" ? { setValue(v) { self.scale = v; } } : null }; } return null; }
   moveBefore(other) { const l = this.comp.list; l.splice(l.indexOf(this), 1); l.splice(l.indexOf(other), 0, this); }
   remove() { const l = this.comp.list; l.splice(l.indexOf(this), 1); }
   sampleImage(pt, r, post, t) {
@@ -93,19 +126,25 @@ class CompItem extends Item {
       addText(txt) { const L = new AVLayer(self, txt, self.width, self.height, () => [0, 0, 0]); const d = new TextDocProp(self);
         L.textProps = { property: k => k === "ADBE Text Document" ? d : null }; self.list.unshift(L); return L; },
       add(item) { const L = new AVLayer(self, item.name, item.width, item.height, item.pixelFn); L.source = item; self.list.unshift(L); return L; },
-      addSolid(col, name, w, h, pa, dur) { const L = new AVLayer(self, name, w, h, () => col); self.list.unshift(L); return L; },
+      addSolid(col, name, w, h, pa, dur) { const L = new AVLayer(self, name, w, h, () => col);
+        const src = new FootageItem(name, w, h, true, () => col); src.mainSource = new SolidSource(); src.remove = () => project.all.splice(project.all.indexOf(src), 1);
+        project.all.push(src); L.source = src; self.list.unshift(L); return L; },
     };
   }
   get numLayers() { return this.list.length; }
   layer(i) { return this.list[i - 1]; }
   get selectedLayers() { return this.list.filter(l => l.selected); }
+  openInViewer() { this.opened = true; }
   remove() { project.all.splice(project.all.indexOf(this), 1); }
 }
 const project = {
   all: [],
   items: null,
   activeItem: null,
+  file: null,
+  renderQueue: { queued: [], items: { add(c) { project.renderQueue.queued.push(c); } } },
 };
+const disabledFx = new Set(); let cancelLutDialog = false;
 project.items = new Proxy({
   get length() { return project.all.length; },
   addComp(...a) { const c = new CompItem(...a); project.all.push(c); return c; },
@@ -149,13 +188,23 @@ class Widget {
   get selection() { return this._sel || null; }
 }
 class Panel extends Widget {}
+class Folder { constructor(p) { this.fsName = p; this.exists = false; } create() { this.exists = true; return true; } get parent() { return new Folder(this.fsName.replace(/\/[^/]*$/, "")); } }
+Folder.myDocuments = new Folder("/Users/me/Documents");
+class File { constructor(p) { this.fsName = p; this.error = ""; } open(m) { this.buf = ""; return true; } write(t) { this.buf += t; }
+  close() { files[this.fsName] = this.buf; if (/\.cube$/.test(this.fsName)) lastCube = this.fsName; } }
+File.openDialog = () => null;
+const systemCalls = [];
 class Window extends Widget { center() {} show() {} }
-const alerts = [];
+const alerts = [], lutPrompts = [];
+let writePref = 1;
 const sandbox = {
-  app: { project, version: "17.0.0", beginUndoGroup() {}, endUndoGroup() {} },
-  CompItem, FootageItem, FolderItem, AVLayer, SolidSource, PlaceholderSource, Panel, Window,
-  $: { os: "Windows 10" }, writeLn() {}, alert: (m) => { alerts.push(m); console.log("ALERT:", m); },
-  File: { openDialog() { return null; } }, Folder: function () {},
+  app: { project, version: "17.0.0", beginUndoGroup() {}, endUndoGroup() {},
+         preferences: { getPrefAsLong: (sec, key) => key === "Pref_SCRIPTING_FILE_NETWORK_SECURITY" ? writePref : 0 } },
+  CompItem, FootageItem, FolderItem, AVLayer, SolidSource, PlaceholderSource, Panel, Window, File, Folder,
+  PropertyValueType: { OneD: 1 }, LayerQuality: { BEST: 2 }, LayerSamplingQuality: { BICUBIC: 1 },
+  system: { callSystem: (c) => { systemCalls.push(c); return ""; } },
+  $: { os: "Windows 10" }, writeLn() {},
+  alert: (m) => { if (/will now ask you for a LUT file/.test(m)) { lutPrompts.push(m); return; } alerts.push(m); console.log("ALERT:", m); },
 };
 sandbox.thisPanel = new Panel("panel");
 vm.runInNewContext(src.replace(/\}\)\(this\);\s*$/, "})(thisPanel);"), sandbox);
@@ -169,23 +218,31 @@ refList.selection = refList.items.findIndex(i => i.text.indexOf("movie_still") =
 let failures = 0;
 function check(ok, msg) { console.log((ok ? "PASS  " : "FAIL  ") + msg); if (!ok) failures++; }
 
-// 1. Match on the layer.
+const setMode = (exact) => { find("radiobutton", "Exact match (3D LUT)").value = exact; find("radiobutton", "Editable effects").value = !exact; };
+const setPut = (adj) => { find("radiobutton", "on an adjustment layer").value = adj; find("radiobutton", "on the layer").value = !adj; };
+const selectOnly = (L) => comp.list.forEach(l => l.selected = (l === L));
+// Compare graded stats against the reference via the exported core maths.
+const core = {}; vm.runInNewContext(src, core); const C = core.ColorMatchCore;
+const grid = (fn) => { const s = []; for (let j = 0; j < 18; j++) for (let i = 0; i < 32; i++) s.push(fn((i + .5) / 32, (j + .5) / 18)); return s; };
+const refSamples = C.stripBars(grid(refPixel), 32, 18);
+const refStats = C.computeStats(refSamples);
+const rawSamples = grid((u, v) => clipPixel(u, v, 5));
+const rawStats = C.computeStats(rawSamples);
+
+console.log("\n=== Editable effects mode ===");
+setMode(false);
 find("button", "Match Selected Layer(s)").onClick();
 console.log(logBox.text);
 check(alerts.length === 0, "no alerts");
 check(!comp.list.some(l => l.name.indexOf("__ColorMatch") === 0), "probe layer removed");
 check(!project.all.some(i => i.name.indexOf("__ColorMatch") === 0), "temporary reference comp removed");
-check(clip.parade.list.map(e => e.name).join("|") ===
-  "ColorMatch Brightness (Levels)|ColorMatch Levels & Cast (Channel Mixer)|ColorMatch Midtone Tint (Color Balance)|ColorMatch Saturation (Vibrance)",
+check(clip.parade.list.map(e => e.name + "=" + e.matchName).join("|") ===
+  "ColorMatch Brightness=ADBE Easy Levels2|ColorMatch Levels & Cast=ADBE CHANNEL MIXER|ColorMatch Midtone Tint=ADBE Color Balance 2|ColorMatch Saturation=ADBE Vibrance",
   "four named effects on the clip, in order");
 const diffs = (logBox.text.match(/difference ([\d.]+)/g) || []).map(s => parseFloat(s.split(" ")[1]));
 check(diffs.length === 5 && diffs[4] < diffs[0] * 0.5, "difference shrinks over the passes: " + diffs.join(" -> "));
-// Compare final graded stats against the reference via the exported core maths.
-const core = {}; vm.runInNewContext(src, core); const C = core.ColorMatchCore;
-const grid = (fn) => { const s = []; for (let j = 0; j < 9; j++) for (let i = 0; i < 16; i++) s.push(fn((i + .5) / 16, (j + .5) / 9)); return s; };
-const refStats = C.computeStats(C.stripBars(grid(refPixel), 16, 9));
 const gradedStats = C.computeStats(grid((u, v) => applyEffects(clipPixel(u, v, 5), clip.parade)));
-const rawStats = C.computeStats(grid((u, v) => clipPixel(u, v, 5)));
+const effectsGraded = grid((u, v) => applyEffects(clipPixel(u, v, 5), clip.parade));
 check(C.statDistance(gradedStats, refStats) < C.statDistance(rawStats, refStats) * 0.5,
   `graded clip is closer to the reference (${C.statDistance(rawStats, refStats).toFixed(3)} -> ${C.statDistance(gradedStats, refStats).toFixed(3)})`);
 
@@ -194,17 +251,95 @@ find("button", "Match Selected Layer(s)").onClick();
 check(clip.parade.list.length === 4, "re-running replaces the old grade (still 4 effects)");
 
 // 3. Adjustment layer mode.
-clip.selected = true; comp.list.forEach(l => { if (l !== clip) l.selected = false; });
-find("radiobutton", "on an adjustment layer").value = true;
-find("radiobutton", "on the layer").value = false;
+selectOnly(clip); setPut(true);
 find("button", "Match Selected Layer(s)").onClick();
 const adj = comp.list.find(l => l.adjustmentLayer);
 check(!!adj && adj.index === clip.index - 1, "adjustment layer created directly above the clip");
 check(clip.parade.list.length === 0 && adj.parade.list.length === 4, "effects moved to the adjustment layer");
 
 // 4. Remove.
-comp.list.forEach(l => l.selected = (l === adj));
+selectOnly(adj);
 find("button", "Remove Grade").onClick();
 check(!comp.list.some(l => l.adjustmentLayer), "Remove Grade deletes the adjustment layer");
+
+// 5. A missing effect gets a substitute.
+disabledFx.add("ADBE Vibrance");
+selectOnly(clip); setPut(false);
+find("button", "Match Selected Layer(s)").onClick();
+const satFx = clip.parade.list.find(e => e.name === "ColorMatch Saturation");
+check(satFx && satFx.matchName === "ADBE HUE SATURATION" && satFx.v("Master Saturation") !== 0,
+  "Vibrance missing -> Hue/Saturation used instead (Master Saturation " + (satFx ? Math.round(satFx.v("Master Saturation")) : "?") + ")");
+check(/Vibrance isn't available - using Hue\/Saturation/.test(logBox.text), "log says which substitute was used");
+disabledFx.clear();
+
+// ---------------------------------------------------------------------------------------------
+console.log("\n=== Exact match (3D LUT) mode ===");
+const sliced = (a, b) => {   // whole-colour-cloud distance, as in solver-sim.js
+  let sd = 99, tot = 0; const D = 48, Q = 40;
+  const r2 = () => { sd = (sd * 1103515245 + 12345) & 0x7fffffff; return sd / 0x7fffffff - 0.5; };
+  for (let k = 0; k < D; k++) { let v = [r2(), r2(), r2()]; const n = Math.hypot(...v); v = v.map(x => x / n);
+    const pa = a.map(p => p[0]*v[0]+p[1]*v[1]+p[2]*v[2]).sort((x, y) => x - y), pb = b.map(p => p[0]*v[0]+p[1]*v[1]+p[2]*v[2]).sort((x, y) => x - y);
+    for (let q = 0; q < Q; q++) { const f = (q + .5) / Q; tot += Math.abs(C.percentile(pa, f) - C.percentile(pb, f)); } }
+  return tot / (D * Q); };
+setMode(true); setPut(false); selectOnly(clip);
+find("button", "Match Selected Layer(s)").onClick();
+console.log(logBox.text);
+check(alerts.length === 0, "no error alerts");
+check(lutPrompts.length === 1 && lutPrompts[0].indexOf(lastCube) !== -1, "user told which .cube file to pick");
+check(lastCube && lastCube.startsWith("/Users/me/Documents/ColorMatch LUTs/ColorMatch_my_clip_mov_"), "LUT written to Documents/ColorMatch LUTs (unsaved project): " + lastCube);
+check(systemCalls.some(c => c.indexOf(lastCube) !== -1 && /clip/.test(c)), "LUT path copied to the clipboard");
+check(clip.parade.list.length === 1 && clip.parade.list[0].name === "ColorMatch Exact Match (LUT)", "old editable grade replaced by one Apply Color LUT effect");
+const lutGraded = grid((u, v) => applyEffects(clipPixel(u, v, 5), clip.parade));
+const wRaw = sliced(rawSamples, refSamples), wEff = sliced(effectsGraded, refSamples), wLut = sliced(lutGraded, refSamples);
+check(wLut < wEff && wLut < wRaw * 0.25, `whole colour spread vs reference: raw ${wRaw.toFixed(4)}, editable ${wEff.toFixed(4)}, LUT ${wLut.toFixed(4)}`);
+check(/measured in AE: difference/.test(logBox.text) && !/barely changed/.test(logBox.text), "result measured in AE, no 'LUT not loaded' warning");
+check(!comp.list.some(l => l.name.indexOf("__ColorMatch") === 0), "probe layers removed");
+
+// User cancels AE's file box -> warning.
+cancelLutDialog = true;
+find("button", "Match Selected Layer(s)").onClick();
+check(/barely changed: the LUT probably wasn't loaded/.test(logBox.text), "cancelled file box is detected and explained");
+cancelLutDialog = false;
+
+// Exact match on an adjustment layer.
+setPut(true); selectOnly(clip);
+find("button", "Match Selected Layer(s)").onClick();
+const adj2 = comp.list.find(l => l.adjustmentLayer);
+check(adj2 && adj2.parade.list.length === 1 && adj2.parade.list[0].lut && clip.parade.list.length === 0, "exact match on an adjustment layer");
+selectOnly(adj2); find("button", "Remove Grade").onClick();
+
+// Writing files not allowed -> clear message, nothing done.
+writePref = 0; alerts.length = 0; setPut(false); selectOnly(clip);
+find("button", "Match Selected Layer(s)").onClick();
+check(alerts.length === 1 && /Allow Scripts to Write Files/.test(alerts[0]), "explains the 'Allow Scripts to Write Files' preference");
+writePref = 1; alerts.length = 0;
+
+// ---------------------------------------------------------------------------------------------
+console.log("\n=== Upscale ===");
+find("checkbox", "After matching, make an upscaled comp:").value = true;   // 4K UHD is the default choice
+find("checkbox", "Add it to the Render Queue").value = true;
+selectOnly(clip);
+find("button", "Match Selected Layer(s)").onClick();
+const up = project.all.find(i => i instanceof CompItem && /Upscaled/.test(i.name));
+check(up && up.name === "Shot 01 - Upscaled 3840x2160" && up.width === 3840 && up.height === 2160, "upscaled comp made: " + (up && up.name));
+const upFx = up && up.list[0].parade.list[0];
+check(upFx && upFx.matchName === "Detail-preserving Upscale" && upFx.v("Scale") === 200, "Detail-preserving Upscale at 200% (found by display name)");
+check(project.renderQueue.queued.includes(up) && up.opened, "added to the Render Queue and opened");
+check(clip.parade.list.length === 1, "the original comp is untouched by the upscale");
+disabledFx.add("Detail-preserving Upscale");
+const upDd = widgets.filter(w => w.type === "dropdownlist")[2];
+upDd.selection = 0;   // 2x
+find("button", "Upscale Active Comp Now").onClick();
+const up2 = project.all.find(i => i instanceof CompItem && i.name === "Shot 01 - Upscaled 3840x2160" && i !== up);
+check(up2 && up2.list[0].scale && up2.list[0].scale[0] === 200 && up2.list[0].parade.list.length === 0, "no upscaler -> plain bicubic layer scaling instead");
+disabledFx.clear();
+
+// ---------------------------------------------------------------------------------------------
+console.log("\n=== Check Effects ===");
+logBox.text = "";
+find("button", "Check Effects").onClick();
+console.log(logBox.text);
+check(/Available \(\d+\): .*Levels.*Apply Color LUT/.test(logBox.text) && /Not found/.test(logBox.text), "lists available and missing effects");
+check(!project.all.some(i => i.name.indexOf("__ColorMatch") === 0), "temporary comps removed");
 
 process.exit(failures ? 1 : 0);
