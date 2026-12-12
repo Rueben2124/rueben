@@ -16,6 +16,8 @@ const FX_DEFS = {
   "ADBE Vibrance": [["Vibrance",0],["Saturation",0]],
   "ADBE HUE SATURATION": [["Channel Control",1],["Channel Range",0],["Master Hue",0],["Master Saturation",0],["Master Lightness",0]],
   "ADBE Apply Color LUT2": [["Choose LUT...",0]],
+  "ADBE Unsharp Mask2": [["Amount",50],["Radius",1],["Threshold",0]],
+  "ADBE Sharpen": [["Sharpen Amount",0]],
   // only the English display name works for the upscaler here, to exercise that fallback
   "Detail-preserving Upscale": [["Scale",100],["Fit To Comp Width",0],["Fit To Comp Height",0],["Alpha",1],["Detail",10],["Reduce Noise",0]],
 };
@@ -23,6 +25,9 @@ const DISPLAY_TO_MN = { "Levels": "ADBE Easy Levels2", "Channel Mixer": "ADBE CH
   "Vibrance": "ADBE Vibrance", "Hue/Saturation": "ADBE HUE SATURATION", "Apply Color LUT": "ADBE Apply Color LUT2" };
 // Files the script writes, and the .cube a user would pick in AE's file box.
 const files = {}; let lastCube = null;
+// AE's LUT file box: answered by the auto-fill helper if one was started for a .cube file,
+// otherwise by the "user" picking the file the script told them about (unless they cancel).
+let helperFor = null, helperWorks = true; const events = [];
 function parseCube(text) {
   const lines = text.split("\n"); let N = 0; const data = [];
   for (const l of lines) {
@@ -45,7 +50,11 @@ function lutLookup(lut, rgb) {   // trilinear, written independently of the scri
 class Prop { constructor(name, v) { this.name = name; this.value = v; } setValue(v) { this.value = v; } }
 class Effect {
   constructor(parade, mn) { this.parade = parade; this.matchName = mn; this.name = mn; this.props = FX_DEFS[mn].map(([n, v]) => new Prop(n, v));
-    if (mn === "ADBE Apply Color LUT2") { this.lut = (lastCube && !cancelLutDialog) ? parseCube(files[lastCube]) : null; } }
+    if (mn === "ADBE Apply Color LUT2") {
+      events.push("file box opened");
+      const picked = helperFor ? (helperWorks ? helperFor : null) : (cancelLutDialog ? null : lastCube);
+      events.push(picked ? "file box answered" : "file box cancelled");
+      this.lut = picked ? parseCube(files[picked]) : null; helperFor = null; } }
   get numProperties() { return this.props.length; }
   property(k) { // match names deliberately unsupported here, to exercise the name / index fallback
     if (typeof k === "number") return this.props[k - 1] || null;
@@ -148,6 +157,7 @@ const project = {
   items: null,
   activeItem: null,
   file: null,
+  bitsPerChannel: 8,
   renderQueue: { queued: [], items: { add(c) { project.renderQueue.queued.push(c); } } },
 };
 const disabledFx = new Set(); let cancelLutDialog = false;
@@ -196,8 +206,10 @@ class Widget {
 class Panel extends Widget {}
 class Folder { constructor(p) { this.fsName = p; this.exists = false; } create() { this.exists = true; return true; } get parent() { return new Folder(this.fsName.replace(/\/[^/]*$/, "")); } }
 Folder.myDocuments = new Folder("/Users/me/Documents");
+Folder.temp = new Folder("/Users/me/Temp");
 class File { constructor(p) { this.fsName = p; this.error = ""; } open(m) { this.buf = ""; return true; } write(t) { this.buf += t; }
-  close() { files[this.fsName] = this.buf; if (/\.cube$/.test(this.fsName)) lastCube = this.fsName; } }
+  get exists() { return files[this.fsName] !== undefined; } remove() { delete files[this.fsName]; return true; }
+  close() { files[this.fsName] = this.buf; if (/\.cube$/.test(this.fsName)) lastCube = this.fsName; if (/\.stop$/.test(this.fsName)) events.push("helper told to stop"); } }
 File.openDialog = () => null;
 const systemCalls = [];
 class Window extends Widget { center() {} show() {} }
@@ -206,10 +218,13 @@ let writePref = 1;
 const sandbox = {
   app: { project, version: "17.0.0", beginUndoGroup(n) { undoGroups.push(n); }, endUndoGroup() {},
          scheduleTask(code, delay, repeat) { tasks.push(code); return tasks.length; },
-         preferences: { getPrefAsLong: (sec, key) => key === "Pref_SCRIPTING_FILE_NETWORK_SECURITY" ? writePref : 0 } },
+         preferences: { getPrefAsLong: (sec, key) => key === "Pref_SCRIPTING_FILE_NETWORK_SECURITY" ? writePref : 0 },
+         settings: { store: {}, haveSetting(s, k) { return (s + "/" + k) in this.store; }, saveSetting(s, k, v) { this.store[s + "/" + k] = v; } } },
   CompItem, FootageItem, FolderItem, AVLayer, SolidSource, PlaceholderSource, Panel, Window, File, Folder,
   PropertyValueType: { OneD: 1 }, LayerQuality: { BEST: 2 }, LayerSamplingQuality: { BICUBIC: 1 },
-  system: { callSystem: (c) => { systemCalls.push(c); return ""; } },
+  system: { callSystem: (c) => { systemCalls.push(c); const m = /^wscript\.exe .*"([^"]+\.cube)"/.exec(c);
+    const mm = /^osascript '[^']+' '([^']+\.cube)'/.exec(c);
+    if (m || mm) { helperFor = (m || mm)[1]; events.push("helper started"); } return ""; } },
   $: { os: "Windows 10", global: null }, writeLn() {},
   alert: (m) => { if (/will now ask you for a LUT file/.test(m)) { lutPrompts.push(m); return; } alerts.push(m); console.log("ALERT:", m); },
 };
@@ -249,8 +264,13 @@ check(alerts.length === 0, "no alerts");
 check(!comp.list.some(l => l.name.indexOf("__ColorMatch") === 0), "probe layer removed");
 check(!project.all.some(i => i.name.indexOf("__ColorMatch") === 0), "temporary reference comp removed");
 check(clip.parade.list.map(e => e.name + "=" + e.matchName).join("|") ===
-  "ColorMatch Brightness=ADBE Easy Levels2|ColorMatch Levels & Cast=ADBE CHANNEL MIXER|ColorMatch Midtone Tint=ADBE Color Balance 2|ColorMatch Saturation=ADBE Vibrance",
-  "four named effects on the clip, in order");
+  "ColorMatch Brightness=ADBE Easy Levels2|ColorMatch Levels & Cast=ADBE CHANNEL MIXER|ColorMatch Midtone Tint=ADBE Color Balance 2|ColorMatch Saturation=ADBE Vibrance|ColorMatch Crisp Detail=ADBE Unsharp Mask2",
+  "four named grade effects on the clip, in order, then the crisp detail");
+{
+  const u = clip.parade.list[4];
+  check(u && u.v("Amount") === 40 && u.v("Radius") === 1.2 && u.v("Threshold") === 3, "crisp detail: gentle Unsharp Mask (amount 40, radius 1.2, threshold 3)");
+  check(project.bitsPerChannel === 16 && /16 bits per channel/.test(logBox.text), "project switched to 16 bits per channel");
+}
 const diffs = (logBox.text.match(/difference ([\d.]+)/g) || []).map(s => parseFloat(s.split(" ")[1]));
 check(diffs.length === 4 && diffs[3] < diffs[0] * 0.5, "difference shrinks over the passes: " + diffs.join(" -> "));
 const gradedStats = C.computeStats(grid((u, v) => applyEffects(clipPixel(u, v, 5), clip.parade)));
@@ -285,14 +305,14 @@ check(comp.resolutionFactor[0] === 1, "cancel restores the comp resolution");
 
 // 2. Re-run replaces the grade instead of stacking it.
 match();
-check(clip.parade.list.length === 4, "re-running replaces the old grade (still 4 effects)");
+check(clip.parade.list.length === 5, "re-running replaces the old grade (still 4 effects + crisp)");
 
 // 3. Adjustment layer mode.
 selectOnly(clip); setPut(true);
 match();
 const adj = comp.list.find(l => l.adjustmentLayer);
 check(!!adj && adj.index === clip.index - 1, "adjustment layer created directly above the clip");
-check(clip.parade.list.length === 0 && adj.parade.list.length === 4, "effects moved to the adjustment layer");
+check(clip.parade.list.length === 0 && adj.parade.list.length === 5, "effects moved to the adjustment layer");
 
 // 4. Remove.
 selectOnly(adj);
@@ -319,34 +339,88 @@ const sliced = (a, b) => {   // whole-colour-cloud distance, as in solver-sim.js
     for (let q = 0; q < Q; q++) { const f = (q + .5) / Q; tot += Math.abs(C.percentile(pa, f) - C.percentile(pb, f)); } }
   return tot / (D * Q); };
 setMode(true); setPut(false); selectOnly(clip);
+const methodDd = widgets.find(w => w.type === "dropdownlist" && w.items.length && /^Smart/.test(w.items[0].text));
+check(methodDd && methodDd.selection && methodDd.selection.index === 0, "method defaults to Smart");
+events.length = 0; systemCalls.length = 0;
 match();
 console.log(logBox.text);
 check(alerts.length === 0, "no error alerts");
-check(lutPrompts.length === 1 && lutPrompts[0].indexOf(lastCube) !== -1, "user told which .cube file to pick");
+check(lutPrompts.length === 0, "no 'pick this LUT file' prompt: the LUT is loaded automatically");
 check(lastCube && lastCube.startsWith("/Users/me/Documents/ColorMatch LUTs/ColorMatch_my_clip_mov_"), "LUT written to Documents/ColorMatch LUTs (unsaved project): " + lastCube);
-check(systemCalls.some(c => c.indexOf(lastCube) !== -1 && /clip/.test(c)), "LUT path copied to the clipboard");
-check(clip.parade.list.length === 1 && clip.parade.list[0].name === "ColorMatch Exact Match (LUT)", "old editable grade replaced by one Apply Color LUT effect");
+check(/powershell\.exe -NoProfile -STA .*-WindowStyle Hidden -File/.test(files["/Users/me/Temp/ColorMatch_autofill.vbs"] || "") &&
+  /GetForegroundWindow[\s\S]*'#32770'[\s\S]*AfterFX[\s\S]*SendWait\('\{ENTER\}'\)/.test(files["/Users/me/Temp/ColorMatch_autofill.ps1"] || ""),
+  "file-box helper scripts written to the temp folder");
+check(systemCalls.some(c => c.indexOf("wscript.exe //B //Nologo") === 0 && c.indexOf('"' + lastCube + '"') !== -1 && /autofill\.stop"$/.test(c)),
+  "helper started hidden, with the LUT path and a stop file");
+check(events.join(" > ") === "helper started > file box opened > file box answered > helper told to stop",
+  "order: helper started, AE's file box answered, then helper stopped (" + events.join(" > ") + ")");
+check(/method: Smart/.test(logBox.text), "log says Smart method was used");
+check(clip.parade.list.map(e => e.name).join("|") === "ColorMatch Exact Match (LUT)|ColorMatch Crisp Detail", "old editable grade replaced by Apply Color LUT + crisp detail");
 const lutGraded = grid((u, v) => applyEffects(clipPixel(u, v, 5), clip.parade));
 const wRaw = sliced(rawSamples, refSamples), wEff = sliced(effectsGraded, refSamples), wLut = sliced(lutGraded, refSamples);
-check(wLut < wEff && wLut < wRaw * 0.25, `whole colour spread vs reference: raw ${wRaw.toFixed(4)}, editable ${wEff.toFixed(4)}, LUT ${wLut.toFixed(4)}`);
-{
+check(wLut < wRaw * 0.3, `Smart: whole colour spread vs reference: raw ${wRaw.toFixed(4)}, Smart LUT ${wLut.toFixed(4)} (editable ${wEff.toFixed(4)})`);
+const aeCheck = (label, ratio) => {
   const m = /check in AE \(one frame\): difference ([\d.]+) -> ([\d.]+) \(expected ([\d.]+)\)/.exec(logBox.text);
-  check(m && Math.abs(+m[2] - +m[3]) < 0.02 && +m[2] < +m[1] * 0.2 && !/barely changed|differs from/.test(logBox.text),
-    "AE's result matches the prediction on the checked frame" + (m ? ` (${m[1]} -> ${m[2]}, expected ${m[3]})` : ""));
-}
+  check(m && Math.abs(+m[2] - +m[3]) < 0.02 && +m[2] < +m[1] * ratio && !/barely changed|differs from/.test(logBox.text),
+    label + ": AE's result matches the prediction on the checked frame" + (m ? ` (${m[1]} -> ${m[2]}, expected ${m[3]})` : ""));
+};
+aeCheck("Smart", 0.3);
 check(!comp.list.some(l => l.name.indexOf("__ColorMatch") === 0), "probe layers removed");
 
-// User cancels AE's file box -> warning.
+// Full method: the closest copy of the whole colour spread.
+methodDd.selection = 1;
+match();
+const fullGraded = grid((u, v) => applyEffects(clipPixel(u, v, 5), clip.parade));
+const wFull = sliced(fullGraded, refSamples);
+check(/method: Full/.test(logBox.text) && wFull < wEff && wFull < wRaw * 0.25, `Full: whole colour spread raw ${wRaw.toFixed(4)}, editable ${wEff.toFixed(4)}, Full LUT ${wFull.toFixed(4)}`);
+aeCheck("Full", 0.2);
+methodDd.selection = 0;
+
+// The helper can't answer (e.g. no Accessibility permission on a Mac) -> the check says so.
+helperWorks = false;
+match();
+check(/barely changed: the LUT probably wasn't loaded/.test(logBox.text), "LUT not loaded is detected and explained");
+helperWorks = true;
+
+// Auto-fill turned off: the old way (told which file to pick, path on the clipboard).
+find("checkbox", "Load the LUT automatically (fill in AE's file box)").value = false;
+systemCalls.length = 0;
+match();
+check(lutPrompts.length === 1 && lutPrompts[0].indexOf(lastCube) !== -1, "auto-fill off: user told which .cube file to pick");
+check(systemCalls.some(c => c.indexOf(lastCube) !== -1 && /clip/.test(c)) && !systemCalls.some(c => /wscript/.test(c)), "auto-fill off: path copied to the clipboard, no helper");
 cancelLutDialog = true;
 match();
 check(/barely changed: the LUT probably wasn't loaded/.test(logBox.text), "cancelled file box is detected and explained");
 cancelLutDialog = false;
+find("checkbox", "Load the LUT automatically (fill in AE's file box)").value = true;
+
+// On a Mac: AppleScript helper run in the background by osascript, plus a one-time note about
+// the Accessibility permission it needs.
+sandbox.$.os = "Macintosh OS 13.4"; systemCalls.length = 0; alerts.length = 0;
+helperWorks = true;
+match();
+{
+  const call = systemCalls.find(c => /^osascript /.test(c));
+  check(call && call.indexOf("'" + lastCube + "'") !== -1 && /autofill\.stop' > \/dev\/null 2>&1 &$/.test(call) &&
+    /keystroke "g" using \{command down, shift down\}/.test(files["/Users/me/Temp/ColorMatch_autofill.applescript"] || ""),
+    "Mac: AppleScript helper started in the background with the LUT path");
+  check(alerts.length === 1 && /Accessibility/.test(alerts[0]), "Mac: explains the Accessibility permission once");
+  alerts.length = 0; match();
+  check(alerts.length === 0, "Mac: ... and only once");
+}
+sandbox.$.os = "Windows 10"; alerts.length = 0;
+
+// Crisp off: just the LUT.
+find("checkbox", "Keep it crisp (HD look: 16-bit colour + fine detail)").value = false;
+match();
+check(clip.parade.list.map(e => e.name).join("|") === "ColorMatch Exact Match (LUT)", "crisp off: only the LUT effect");
+find("checkbox", "Keep it crisp (HD look: 16-bit colour + fine detail)").value = true;
 
 // Exact match on an adjustment layer.
 setPut(true); selectOnly(clip);
 match();
 const adj2 = comp.list.find(l => l.adjustmentLayer);
-check(adj2 && adj2.parade.list.length === 1 && adj2.parade.list[0].lut && clip.parade.list.length === 0, "exact match on an adjustment layer");
+check(adj2 && adj2.parade.list.length === 2 && adj2.parade.list[0].lut && clip.parade.list.length === 0, "exact match on an adjustment layer");
 selectOnly(adj2); find("button", "Remove Grade").onClick();
 
 // Writing files not allowed -> clear message, nothing done.
@@ -366,9 +440,9 @@ check(up && up.name === "Shot 01 - Upscaled 3840x2160" && up.width === 3840 && u
 const upFx = up && up.list[0].parade.list[0];
 check(upFx && upFx.matchName === "Detail-preserving Upscale" && upFx.v("Scale") === 200, "Detail-preserving Upscale at 200% (found by display name)");
 check(project.renderQueue.queued.includes(up) && up.opened, "added to the Render Queue and opened");
-check(clip.parade.list.length === 1, "the original comp is untouched by the upscale");
+check(clip.parade.list.length === 2, "the original comp is untouched by the upscale");
 disabledFx.add("Detail-preserving Upscale");
-const upDd = widgets.filter(w => w.type === "dropdownlist")[2];
+const upDd = widgets.find(w => w.type === "dropdownlist" && w.items.some(i => i.text === "2x size"));
 upDd.selection = 0;   // 2x
 find("button", "Upscale Active Comp Now").onClick();
 const up2 = project.all.find(i => i instanceof CompItem && i.name === "Shot 01 - Upscaled 3840x2160" && i !== up);

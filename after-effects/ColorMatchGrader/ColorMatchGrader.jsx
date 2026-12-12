@@ -1,5 +1,5 @@
 /*
- * ColorMatch Grader  v2.0
+ * ColorMatch Grader  v2.1
  * After Effects 2020 (17.x) and newer  -  ExtendScript / ScriptUI
  *
  * WHAT IT DOES
@@ -8,13 +8,24 @@
  *   of your clip and gives your clip the reference's look. There are two ways to do that:
  *
  *   EXACT MATCH (3D LUT) - the closest match
- *     The script matches the clip's whole spread of colours to the reference's, not just a few
- *     summary numbers, writes that as a standard .cube 3D LUT file, and applies it with AE's
- *     built-in Apply Color LUT effect. A 3D LUT can represent any colour change that works pixel
- *     by pixel, so this one effect covers everything Curves, Lumetri, Looks, Selective Color,
- *     Hue/Saturation, film emulations etc. could do together, even if a given effect isn't in
- *     your copy of AE. After Effects does not let scripts set the LUT file, so AE shows a file box
- *     and you pick the file the script just wrote (its path is copied to your clipboard).
+ *     The script compares your clip with the reference, works out a colour change, writes it as
+ *     a standard .cube 3D LUT file, and applies it with AE's built-in Apply Color LUT effect. A 3D
+ *     LUT can represent any colour change that works pixel by pixel, so this one effect covers
+ *     everything Curves, Lumetri, Looks, Selective Color, Hue/Saturation, film emulations etc.
+ *     could do together, even if a given effect isn't in your copy of AE. Two methods:
+ *       SMART (default) - matches colour by colour: the clip's skin goes towards the reference's
+ *         skin, its shadows towards the reference's shadows, skies and backgrounds towards
+ *         similar colours in the reference. Skin is protected from odd tints, and the tone curve
+ *         can't crush detail. The look is applied where it belongs instead of "slapped on".
+ *       FULL - copies the reference's whole colour spread as exactly as possible. Strongest match,
+ *         but it can push colours where they don't belong when the shots have different content.
+ *     After Effects does not let scripts set the LUT file and always opens a file box, so a small
+ *     helper fills that box in and presses Enter for you (PowerShell on Windows, AppleScript on a
+ *     Mac). If it can't, pick the file yourself: its path is on your clipboard.
+ *
+ *   KEEP IT CRISP (HD look, on by default)
+ *     Switches the project to 16 bits per channel (no banding in skies and skin after the grade)
+ *     and adds a gentle Unsharp Mask after the grade to bring back fine detail.
  *
  *   EDITABLE EFFECTS - a grade you can tweak
  *     1. Levels         -> where the midtones sit between black and white (gamma)
@@ -34,7 +45,24 @@
  *   layer and writes them out as a string of hex colours. The script reads that string back with
  *   valueAtTime(), turns it into statistics, and deletes the helper layer when it is done.
  *
- * HOW EXACT MATCH WORKS (colour distribution transfer, Pitie et al. 2005)
+ * HOW SMART MATCH WORKS
+ *   Colours are compared in Oklab (a colour space where equal steps look equally different, with
+ *   brightness separate from colour).
+ *     1. Tone: the clip's brightness is matched to the reference's by percentiles, but no part of
+ *        the curve may get flatter or steeper than set limits, so detail is never crushed.
+ *     2. Colour families: each shot's colours are grouped (k-means) into families: skin, shadows,
+ *        sky, bright neutrals ... Each clip family is compared with the reference families that
+ *        look like it AND with the clip's own families that look like it; the move is the
+ *        difference between the two. A colour the two shots already share stays put, and a shot
+ *        matched to itself doesn't change at all.
+ *     3. Tint by brightness: the reference's average colour at each brightness (teal shadows,
+ *        warm highlights ...) minus the clip's, so the grade's overall tint comes through too.
+ *     4. Skin (any colour that looks like skin) keeps most of its own hue and can only move a
+ *        little, whatever the colours around it do.
+ *     5. All moves are blended smoothly through the colour cube (no edges, no banding) and baked
+ *        into the LUT.
+ *
+ * HOW FULL MATCH WORKS (colour distribution transfer, Pitie et al. 2005)
  *   Treat each sample as a point in a 3D colour cube. Look at both clouds of points along three
  *   perpendicular directions, and for each direction remap the clip's points so their spread along
  *   that direction matches the reference's (1D histogram matching). Repeat with the directions
@@ -77,7 +105,7 @@
     // Settings. Every number the script uses lives here.
     // =============================================================================================
     var SCRIPT_NAME = "ColorMatch Grader";
-    var VERSION = "2.0";
+    var VERSION = "2.1";
     var FX_PREFIX = "ColorMatch ";            // every effect/layer the script makes starts with this
     var PROBE_NAME = "__ColorMatch probe__";  // temporary helper text layer
     var REF_COMP_NAME = "__ColorMatch reference probe__";
@@ -94,12 +122,15 @@
         BALANCE:  FX_PREFIX + "Midtone Tint",
         VIBRANCE: FX_PREFIX + "Saturation",
         LUT:      FX_PREFIX + "Exact Match (LUT)",
+        CRISP:    FX_PREFIX + "Crisp Detail",
         UPSCALE:  FX_PREFIX + "Upscale"
     };
 
     // Ways to name an effect: match names first, then the English display name (both are accepted
     // by addProperty / canAddProperty).
     var LUT_EFFECT = ["ADBE Apply Color LUT2", "ADBE Apply Color LUT", "Apply Color LUT"];
+    // "Keep it crisp": a gentle Unsharp Mask (or plain Sharpen if Unsharp Mask is missing).
+    var CRISP_EFFECT = ["ADBE Unsharp Mask2", "ADBE Unsharp Mask", "Unsharp Mask", "ADBE Sharpen", "Sharpen"];
     var UPSCALE_EFFECT = ["ADBE Upscale", "ADBE Detail Preserving Upscale",
                           "ADBE DetailPreservingUpscale", "Detail-preserving Upscale"];
 
@@ -137,9 +168,9 @@
 
     // Quality presets: how much is measured. Fast is several times quicker than Best.
     var QUALITY = [
-        { label: "Fast", gridX: 10, exactGridX: 16, refFrames: 2, clipFrames: 1, passes: 3, iterations: 6, lutCompute: 17 },
-        { label: "Balanced", gridX: 12, exactGridX: 24, refFrames: 3, clipFrames: 2, passes: 4, iterations: 8, lutCompute: 25 },
-        { label: "Best", gridX: 16, exactGridX: 32, refFrames: 5, clipFrames: 3, passes: 5, iterations: 10, lutCompute: 33 }
+        { label: "Fast", gridX: 10, exactGridX: 16, refFrames: 2, clipFrames: 1, passes: 3, iterations: 6, lutCompute: 17, families: 6 },
+        { label: "Balanced", gridX: 12, exactGridX: 24, refFrames: 3, clipFrames: 2, passes: 4, iterations: 8, lutCompute: 25, families: 8 },
+        { label: "Best", gridX: 16, exactGridX: 32, refFrames: 5, clipFrames: 3, passes: 5, iterations: 10, lutCompute: 33, families: 10 }
     ];
     var DEFAULT_QUALITY = 1;
 
@@ -173,6 +204,31 @@
         tickDelayMs: 15,    // break between slices
         measureMaxWidth: 960,   // while measuring, comps render at reduced resolution down to ~this width
         lutSizes: [17, 25, 33],
+        // Smart match (see "Smart match" below). Oklab units: L 0..1, a/b roughly -0.3..0.3.
+        smart: {
+            families: 8,        // colour families per shot (k-means clusters)
+            kmeansIters: 12,
+            chromaWeight: 2,    // colour counts double vs. brightness when grouping and matching
+            matchL: 0.15,       // how far apart in brightness families can be and still match
+            matchAB: 0.10,      // ... and in colour
+            maxShift: 0.09,     // biggest colour move for a family
+            hueKeep: 0.2,       // share of a family's own hue that is kept (0 = take the reference's)
+            skinHueKeep: 0.65,  // skin keeps most of its hue ...
+            skinMaxShift: 0.04, // ... and can only move a little
+            skinHueMin: 20, skinHueMax: 80, skinCMin: 0.025, skinCMax: 0.17, skinLMin: 0.35, skinLMax: 0.93,
+            sigmaMin: 0.06, sigmaMax: 0.22,   // how far each family's move spreads through the colour cube
+            globalWeight: 0.02, // small overall move for colours far from every family
+            bandSigma: 0.06,    // brightness width used for the "tint at this brightness" comparison
+            bandTable: 64,      // brightness levels in that tint table
+            bandMix: 0.8,       // share of each pixel's colour move that comes from that table ...
+            skinBandCut: 0.8,   // ... reduced by this share on skin
+            toneKnots: 16,
+            toneQLo: 0.01, toneQHi: 0.99,
+            toneAmount: 1.0,    // 1 = match the reference's brightness fully
+            slopeMin: 0.4,      // tone curve never flatter than this (keeps detail) ...
+            slopeMax: 2.5       // ... or steeper than this (no harsh contrast / banding)
+        },
+        crisp: { amount: 40, radius: 1.2, threshold: 3, sharpen: 12 },
         defaultLutSize: 33
     };
 
@@ -583,7 +639,13 @@
         this.steps.push(step);
         return this.steps.length >= this.n;
     };
-    TransferBuilder.prototype.result = function () { return { steps: this.steps }; };
+    TransferBuilder.prototype.result = function () {
+        var steps = this.steps;
+        return {
+            steps: steps,
+            apply: function (c) { for (var i = 0; i < steps.length; i++) { applyStep(steps[i], c); } }
+        };
+    };
 
     function buildTransfer(src, ref, iterations) {
         var tb = new TransferBuilder(src, ref, iterations);
@@ -591,10 +653,340 @@
         return tb.result();
     }
 
+    // Runs one colour through a transfer (either method). Returns a new [r,g,b].
     function applyTransfer(T, rgb) {
         var c = [rgb[0], rgb[1], rgb[2]];
-        for (var i = 0; i < T.steps.length; i++) { applyStep(T.steps[i], c); }
+        T.apply(c);
         return c;
+    }
+
+
+    // ---------------------------------------------------------------------------------------------
+    // Smart match: colour-by-colour transfer that keeps the clip looking natural.
+    //
+    // The "Full" transfer above makes the clip's whole colour spread copy the reference's. When
+    // the two shots contain different things (a reference that is mostly teal sky vs. a clip that
+    // is mostly faces), that drags colours where they don't belong and looks "slapped on". Smart
+    // match instead:
+    //   1. works in Oklab, a colour space where distances look even to the eye
+    //      (L = brightness, a/b = colour);
+    //   2. matches brightness with a tone curve whose steepness is limited, so it can't crush
+    //      shadows, clip highlights or flatten detail (that's what keeps it looking HD);
+    //   3. groups the colours of each shot into families with k-means (skin, sky, foliage, dark
+    //      shadows, bright neutrals ...);
+    //   4. moves each of the clip's families towards the reference families that are most like it
+    //      in brightness and colour. So skin goes towards the reference's skin or warm tones,
+    //      shadows take the reference's shadow tint, skies take its sky colour. Skin tones are
+    //      protected from big hue changes;
+    //   5. blends those moves smoothly through the colour cube, so every colour in between
+    //      changes gradually (no edges, no banding).
+    // ---------------------------------------------------------------------------------------------
+    function srgbToLinear(c) { return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); }
+    function linearToSrgb(c) {
+        c = clamp(c, 0, 1);
+        return c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+    }
+    function cbrt(x) { return x < 0 ? -Math.pow(-x, 1 / 3) : Math.pow(x, 1 / 3); }
+
+    // sRGB (0..1) -> Oklab [L, a, b] (Bjorn Ottosson's published matrices).
+    function toOklab(rgb, out) {
+        var r = srgbToLinear(clamp(rgb[0], 0, 1)), g = srgbToLinear(clamp(rgb[1], 0, 1)),
+            b = srgbToLinear(clamp(rgb[2], 0, 1));
+        var l = cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+        var m = cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+        var s = cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+        out = out || [0, 0, 0];
+        out[0] = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s;
+        out[1] = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
+        out[2] = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
+        return out;
+    }
+
+    function fromOklab(lab, out) {
+        var l = lab[0] + 0.3963377774 * lab[1] + 0.2158037573 * lab[2];
+        var m = lab[0] - 0.1055613458 * lab[1] - 0.0638541728 * lab[2];
+        var s = lab[0] - 0.0894841775 * lab[1] - 1.2914855480 * lab[2];
+        l = l * l * l; m = m * m * m; s = s * s * s;
+        out = out || [0, 0, 0];
+        out[0] = linearToSrgb(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s);
+        out[1] = linearToSrgb(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s);
+        out[2] = linearToSrgb(-0.0041960863 * l - 0.7034186147 * m + 1.7076764010 * s);
+        return out;
+    }
+
+    function isSkinTone(L, a, b) {
+        var C = Math.sqrt(a * a + b * b), h = Math.atan2(b, a) * 180 / Math.PI;
+        var S = CFG.smart;
+        return C >= S.skinCMin && C <= S.skinCMax && h >= S.skinHueMin && h <= S.skinHueMax &&
+            L >= S.skinLMin && L <= S.skinLMax;
+    }
+
+    // 0..1: how much a colour looks like skin (soft edges around the isSkinTone box).
+    function skinWeight(L, a, b) {
+        var S = CFG.smart, C = Math.sqrt(a * a + b * b), h = Math.atan2(b, a) * 180 / Math.PI;
+        var ramp = function (v, lo, hi, soft) {
+            if (v < lo - soft || v > hi + soft) { return 0; }
+            if (v < lo) { return (v - lo + soft) / soft; }
+            if (v > hi) { return (hi + soft - v) / soft; }
+            return 1;
+        };
+        return ramp(h, S.skinHueMin, S.skinHueMax, 12) * ramp(C, S.skinCMin, S.skinCMax, 0.015) *
+            ramp(L, S.skinLMin, S.skinLMax, 0.08);
+    }
+
+    /*
+     * Brightness curve: percentile-matches the clip's L to the reference's L, then limits how
+     * steep or flat any part of the curve may be (CFG.smart.slopeMin..slopeMax), working outwards
+     * from the midtones. Stored like makeAxisMap: a table of shifts.
+     */
+    function makeToneCurve(srcL, refL) {
+        var S = CFG.smart, K = S.toneKnots, qs = [], k;
+        for (k = 0; k < K; k++) { qs.push(S.toneQLo + (S.toneQHi - S.toneQLo) * k / (K - 1)); }
+        var qa = quantiles(srcL, qs), qr = quantiles(refL, qs), xs = [], ys = [];
+        for (k = 0; k < K; k++) {
+            if (xs.length > 0 && qa[k] <= xs[xs.length - 1] + 1e-3) { continue; }
+            xs.push(qa[k]); ys.push(qa[k] + S.toneAmount * (qr[k] - qa[k]));
+        }
+        if (xs.length < 2) {
+            var sh = ys.length ? ys[0] - xs[0] : 0;
+            return { lo: 0, hi: 1, step: 1, d: [sh, sh] };
+        }
+        var mid = Math.floor(xs.length / 2), slope;
+        for (k = mid + 1; k < xs.length; k++) {
+            slope = clamp((ys[k] - ys[k - 1]) / (xs[k] - xs[k - 1]), S.slopeMin, S.slopeMax);
+            ys[k] = ys[k - 1] + slope * (xs[k] - xs[k - 1]);
+        }
+        for (k = mid - 1; k >= 0; k--) {
+            slope = clamp((ys[k + 1] - ys[k]) / (xs[k + 1] - xs[k]), S.slopeMin, S.slopeMax);
+            ys[k] = ys[k + 1] - slope * (xs[k + 1] - xs[k]);
+        }
+        var lo = xs[0], hi = xs[xs.length - 1], T = CFG.lutTable, d = new Array(T), j = 0, t;
+        for (t = 0; t < T; t++) {
+            var xv = lo + (hi - lo) * t / (T - 1);
+            while (j < xs.length - 2 && xv > xs[j + 1]) { j++; }
+            var f = clamp((xv - xs[j]) / (xs[j + 1] - xs[j]), 0, 1);
+            d[t] = ys[j] + f * (ys[j + 1] - ys[j]) - xv;
+        }
+        return { lo: lo, hi: hi, step: (hi - lo) / (T - 1), d: d };
+    }
+
+    /*
+     * k-means on Oklab points (colour weighted by CFG.smart.chromaWeight). Starts from
+     * brightness bands plus the most distinct colours, so different hues at the same brightness
+     * (skin vs. sky) get their own families. Returns [{ L, a, b, n, spread }].
+     */
+    function kmeansLab(pts, K, iters) {
+        var n = pts.length, cw = CFG.smart.chromaWeight, P = new Array(n), i, j, k, it;
+        for (i = 0; i < n; i++) { P[i] = [pts[i][0], pts[i][1] * cw, pts[i][2] * cw]; }
+        K = Math.min(K, n);
+        var centers = [], K1 = Math.ceil(K / 2), Ls = new Array(n);
+        for (i = 0; i < n; i++) { Ls[i] = P[i][0]; }
+        var bounds = [];
+        for (k = 0; k <= K1; k++) { bounds.push(k / K1); }
+        var cuts = quantiles(Ls, bounds);
+        for (k = 0; k < K1; k++) {
+            var sum = [0, 0, 0], cnt = 0;
+            for (i = 0; i < n; i++) {
+                if (P[i][0] >= cuts[k] && (P[i][0] < cuts[k + 1] || k === K1 - 1)) {
+                    sum[0] += P[i][0]; sum[1] += P[i][1]; sum[2] += P[i][2]; cnt++;
+                }
+            }
+            if (cnt > 0) { centers.push([sum[0] / cnt, sum[1] / cnt, sum[2] / cnt]); }
+        }
+        var minD = new Array(n);
+        for (i = 0; i < n; i++) { minD[i] = Infinity; }
+        while (centers.length < K) {                     // add the most distinct colours
+            var best = -1, bestD = -1, cl = centers[centers.length - 1];
+            for (i = 0; i < n; i++) {
+                var dx = P[i][0] - cl[0], dy = P[i][1] - cl[1], dz = P[i][2] - cl[2];
+                var dd = dx * dx + dy * dy + dz * dz;
+                if (dd < minD[i]) { minD[i] = dd; }
+                if (minD[i] > bestD) { bestD = minD[i]; best = i; }
+            }
+            if (best < 0 || bestD <= 1e-8) { break; }
+            centers.push([P[best][0], P[best][1], P[best][2]]);
+        }
+        var assign = new Array(n);
+        for (it = 0; it < iters; it++) {
+            for (i = 0; i < n; i++) {
+                var bk = 0, bd = Infinity;
+                for (k = 0; k < centers.length; k++) {
+                    var ex = P[i][0] - centers[k][0], ey = P[i][1] - centers[k][1], ez = P[i][2] - centers[k][2];
+                    var e = ex * ex + ey * ey + ez * ez;
+                    if (e < bd) { bd = e; bk = k; }
+                }
+                assign[i] = bk;
+            }
+            var acc = [];
+            for (k = 0; k < centers.length; k++) { acc.push([0, 0, 0, 0]); }
+            for (i = 0; i < n; i++) {
+                var A = acc[assign[i]];
+                A[0] += P[i][0]; A[1] += P[i][1]; A[2] += P[i][2]; A[3]++;
+            }
+            for (k = 0; k < centers.length; k++) {
+                if (acc[k][3] > 0) { centers[k] = [acc[k][0] / acc[k][3], acc[k][1] / acc[k][3], acc[k][2] / acc[k][3]]; }
+            }
+        }
+        var out = [], spread = [], cnts = [];
+        for (k = 0; k < centers.length; k++) { spread.push(0); cnts.push(0); }
+        for (i = 0; i < n; i++) {
+            k = assign[i];
+            var fx = P[i][0] - centers[k][0], fy = P[i][1] - centers[k][1], fz = P[i][2] - centers[k][2];
+            spread[k] += fx * fx + fy * fy + fz * fz; cnts[k]++;
+        }
+        for (k = 0; k < centers.length; k++) {
+            if (cnts[k] === 0) { continue; }
+            out.push({ L: centers[k][0], a: centers[k][1] / cw, b: centers[k][2] / cw, n: cnts[k],
+                spread: Math.sqrt(spread[k] / cnts[k]) });
+        }
+        return out;
+    }
+
+    /*
+     * Builds the Smart transfer, one stage per step() call (convert, tone curve, cluster clip,
+     * cluster reference, match). result() then has apply(c) for any colour.
+     */
+    function SmartBuilder(src, ref, opts) {
+        this.src = src; this.ref = ref; this.stage = 0;
+        this.K = (opts && opts.families) || CFG.smart.families;
+        this.iters = CFG.smart.kmeansIters;
+    }
+    SmartBuilder.prototype.step = function () {
+        var S = CFG.smart, i, j;
+        if (this.stage === 0) {
+            this.sl = []; this.rl = [];
+            for (i = 0; i < this.src.length; i++) { this.sl.push(toOklab(this.src[i])); }
+            for (i = 0; i < this.ref.length; i++) { this.rl.push(toOklab(this.ref[i])); }
+        } else if (this.stage === 1) {
+            var sL = new Array(this.sl.length), rL = new Array(this.rl.length);
+            for (i = 0; i < this.sl.length; i++) { sL[i] = this.sl[i][0]; }
+            for (i = 0; i < this.rl.length; i++) { rL[i] = this.rl[i][0]; }
+            this.tone = makeToneCurve(sL, rL);
+            for (i = 0; i < this.sl.length; i++) {           // clip colours after the tone curve
+                this.sl[i] = [this.sl[i][0] + mapShift(this.tone, this.sl[i][0]), this.sl[i][1], this.sl[i][2]];
+            }
+        } else if (this.stage === 2) {
+            this.clipFam = kmeansLab(this.sl, this.K, this.iters);
+        } else if (this.stage === 3) {
+            this.refFam = kmeansLab(this.rl, this.K, this.iters);
+        } else if (this.stage === 4) {
+            // Each clip family is compared with the reference families that look like it AND with
+            // the clip families that look like it, using the same weights. The move is the
+            // difference between the two neighbourhoods, so a colour the two shots already share
+            // stays put, and identical shots give no change at all.
+            var N = this.sl.length, M = this.rl.length, kernels = [], ga = 0, gb = 0, cw = S.chromaWeight;
+            var self = this;
+            var hood = function (f, fams, total) {
+                var ws = 0, a = 0, b = 0, cc = 0, best = null, bestCost = Infinity, q;
+                for (q = 0; q < fams.length; q++) {
+                    var r = fams[q], dL = f.L - r.L, da0 = f.a - r.a, db0 = f.b - r.b;
+                    var cost = dL * dL / (S.matchL * S.matchL) + (da0 * da0 + db0 * db0) / (S.matchAB * S.matchAB);
+                    var w = (r.n / total) * Math.exp(-0.5 * cost);
+                    if (cost < bestCost) { bestCost = cost; best = r; }
+                    ws += w; a += w * r.a; b += w * r.b; cc += w * Math.sqrt(r.a * r.a + r.b * r.b);
+                }
+                if (ws < 1e-12) { return { a: best.a, b: best.b, C: Math.sqrt(best.a * best.a + best.b * best.b) }; }
+                return { a: a / ws, b: b / ws, C: cc / ws };
+            };
+            for (i = 0; i < this.clipFam.length; i++) {
+                var f = this.clipFam[i], hr = hood(f, this.refFam, M), hc = hood(f, self.clipFam, N);
+                var fC = Math.sqrt(f.a * f.a + f.b * f.b), skin = isSkinTone(f.L, f.a, f.b);
+                // target: the family's colour moved by the hue/colour difference of the two neighbourhoods
+                var ta = f.a + (hr.a - hc.a), tb = f.b + (hr.b - hc.b);
+                var tC = Math.max(0, fC + (hr.C - hc.C)), tm = Math.sqrt(ta * ta + tb * tb);
+                if (tm > 1e-4) { ta *= tC / tm; tb *= tC / tm; }
+                var keep = skin ? S.skinHueKeep : S.hueKeep;
+                if (fC > 0.02 && tC > 0.02 && keep > 0) {       // keep part of the clip's own hue
+                    var hO = Math.atan2(f.b, f.a), hT = Math.atan2(tb, ta), dh = hT - hO;
+                    while (dh > Math.PI) { dh -= 2 * Math.PI; }
+                    while (dh < -Math.PI) { dh += 2 * Math.PI; }
+                    var h = hO + (1 - keep) * dh;
+                    ta = tC * Math.cos(h); tb = tC * Math.sin(h);
+                }
+                var sa = ta - f.a, sb = tb - f.b, sm = Math.sqrt(sa * sa + sb * sb);
+                var maxS = skin ? S.skinMaxShift : S.maxShift;
+                if (sm > maxS) { sa *= maxS / sm; sb *= maxS / sm; }
+                kernels.push({ c: [f.L, f.a * cw, f.b * cw], s2: Math.pow(clamp(f.spread, S.sigmaMin, S.sigmaMax), 2),
+                    w: Math.sqrt(f.n / N), da: sa, db: sb, skin: skin });
+                ga += f.n * sa; gb += f.n * sb;
+            }
+            this.kernels = kernels;
+            this.global = { da: ga / N, db: gb / N };
+            // The overall tint at each brightness (teal shadows, warm highlights ...): the
+            // reference's average colour at that brightness minus the clip's. Used per pixel, so
+            // whites and blacks that belong to no family still get the grade's tint.
+            // (each shot is first binned by brightness, so this stays quick in ExtendScript)
+            var BT = S.bandTable, band = [], s2 = S.bandSigma * S.bandSigma, HB = 256;
+            var binned = function (pts) {
+                var h = [], q, k2;
+                for (q = 0; q < HB; q++) { h.push([0, 0, 0]); }
+                for (q = 0; q < pts.length; q++) {
+                    k2 = clamp(Math.floor(pts[q][0] * HB), 0, HB - 1);
+                    h[k2][0]++; h[k2][1] += pts[q][1]; h[k2][2] += pts[q][2];
+                }
+                return h;
+            };
+            var rl = binned(this.rl), sl = binned(this.sl);
+            var avgAt = function (L, h) {
+                var ws = 0, a = 0, b = 0, q;
+                for (q = 0; q < HB; q++) {
+                    if (h[q][0] === 0) { continue; }
+                    var d = (q + 0.5) / HB - L, w = Math.exp(-0.5 * d * d / s2);
+                    ws += w * h[q][0]; a += w * h[q][1]; b += w * h[q][2];
+                }
+                return ws > 1e-6 ? [a / ws, b / ws, ws] : null;
+            };
+            for (i = 0; i < BT; i++) {
+                var Lb = i / (BT - 1), ar = avgAt(Lb, rl), ac = avgAt(Lb, sl), ba = 0, bb = 0;
+                if (ar && ac) {
+                    ba = ar[0] - ac[0]; bb = ar[1] - ac[1];
+                    var bm = Math.sqrt(ba * ba + bb * bb);
+                    if (bm > S.maxShift) { ba *= S.maxShift / bm; bb *= S.maxShift / bm; }
+                }
+                band.push([ba, bb]);
+            }
+            // brightness levels neither shot has use the nearest level that both have
+            for (i = 1; i < BT; i++) { if (band[i][0] === 0 && band[i][1] === 0) { band[i] = band[i - 1]; } }
+            for (i = BT - 2; i >= 0; i--) { if (band[i][0] === 0 && band[i][1] === 0) { band[i] = band[i + 1]; } }
+            this.band = band;
+        }
+        this.stage++;
+        return this.stage >= 5;
+    };
+    SmartBuilder.prototype.result = function () {
+        var tone = this.tone, kernels = this.kernels, glob = this.global, band = this.band, S = CFG.smart;
+        var cw = S.chromaWeight, BT = band.length, mix = S.bandMix, lab = [0, 0, 0];
+        return {
+            kernels: kernels, tone: tone, band: band,
+            apply: function (c) {
+                toOklab(c, lab);
+                var L = lab[0] + mapShift(tone, lab[0]);
+                var ws = S.globalWeight, sa = S.globalWeight * glob.da, sb = S.globalWeight * glob.db, k;
+                for (k = 0; k < kernels.length; k++) {
+                    var K = kernels[k], dx = L - K.c[0], dy = lab[1] * cw - K.c[1], dz = lab[2] * cw - K.c[2];
+                    var w = K.w * Math.exp(-0.5 * (dx * dx + dy * dy + dz * dz) / K.s2);
+                    ws += w; sa += w * K.da; sb += w * K.db;
+                }
+                sa /= ws; sb /= ws;
+                // tint for this brightness, eased off on skin
+                var x = clamp(L, 0, 1) * (BT - 1), i0 = Math.min(BT - 2, Math.floor(x)), f = x - i0;
+                var skinW = skinWeight(lab[0], lab[1], lab[2]);
+                var bmix = mix * (1 - S.skinBandCut * skinW);
+                sa = (1 - mix) * sa + bmix * (band[i0][0] + f * (band[i0 + 1][0] - band[i0][0]));
+                sb = (1 - mix) * sb + bmix * (band[i0][1] + f * (band[i0 + 1][1] - band[i0][1]));
+                // skin can only move a little, whatever the families around it do
+                var cap = S.maxShift + skinW * (S.skinMaxShift - S.maxShift), m = Math.sqrt(sa * sa + sb * sb);
+                if (m > cap) { sa *= cap / m; sb *= cap / m; }
+                lab[0] = L; lab[1] += sa; lab[2] += sb;
+                fromOklab(lab, c);
+            }
+        };
+    };
+
+    function buildSmartTransfer(src, ref, opts) {
+        var sb = new SmartBuilder(src, ref, opts);
+        while (!sb.step()) { /* keep going */ }
+        return sb.result();
     }
 
     /*
@@ -608,12 +1000,12 @@
         this.d = new Array(M * M * M * 3);
     }
     LutBaker.prototype.step = function () {
-        var M = this.M, b = this.b, steps = this.T.steps, d = this.d, g, r, s, c = [0, 0, 0];
+        var M = this.M, b = this.b, T = this.T, d = this.d, g, r, c = [0, 0, 0];
         if (b >= M) { return true; }
         for (g = 0; g < M; g++) {
             for (r = 0; r < M; r++) {
                 c[0] = r / (M - 1); c[1] = g / (M - 1); c[2] = b / (M - 1);
-                for (s = 0; s < steps.length; s++) { applyStep(steps[s], c); }
+                T.apply(c);
                 var i = ((b * M + g) * M + r) * 3;
                 d[i] = c[0] - r / (M - 1); d[i + 1] = c[1] - g / (M - 1); d[i + 2] = c[2] - b / (M - 1);
             }
@@ -740,6 +1132,8 @@
             buildTransfer: buildTransfer, applyTransfer: applyTransfer, buildLut: buildLut,
             sampleLut: sampleLut, lutToCube: lutToCube, transferBases: transferBases, quantiles: quantiles,
             TransferBuilder: TransferBuilder, LutBaker: LutBaker, CubeWriter: CubeWriter,
+            SmartBuilder: SmartBuilder, buildSmartTransfer: buildSmartTransfer, toOklab: toOklab,
+            fromOklab: fromOklab, isSkinTone: isSkinTone, kmeansLab: kmeansLab,
             QUALITY: QUALITY
         };
         return;
@@ -1017,21 +1411,209 @@
         }
     }
 
+    // Writes a plain-ASCII text file (helper scripts: no byte-order mark, which would break them).
+    // Line endings are written out explicitly (CR LF for Windows scripts), not left to translation.
+    function writeAsciiFile(file, text, windowsLines) {
+        file.encoding = "BINARY";
+        file.lineFeed = "Unix";
+        if (!file.open("w")) { throw new Error("Couldn't write " + file.fsName + " (" + file.error + ")"); }
+        file.write(windowsLines ? text.replace(/\r?\n/g, "\r\n") : text);
+        file.close();
+    }
+
+    /*
+     * Filling in AE's LUT file box automatically.
+     *
+     * After Effects doesn't let scripts set Apply Color LUT's file: it always opens a file box when
+     * the effect is added, and the script is paused until that box closes. So, just before adding
+     * the effect, the script starts a tiny helper program in the background. The helper waits for
+     * After Effects' file box to appear, types the LUT's path into it and presses Enter. A "stop"
+     * file tells the helper to quit once the effect is in (it also gives up by itself after
+     * 25 seconds), so it never touches any other window.
+     *   Windows: a PowerShell script, started hidden through a one-line VBScript (so no console
+     *            window flashes up and AE isn't kept waiting).
+     *   Mac:     an AppleScript run by osascript. macOS asks once for Accessibility permission
+     *            (System Settings > Privacy & Security > Accessibility) before it can type.
+     * If the helper can't do its job, the file box simply stays open for the user to pick the file
+     * (its path is also on the clipboard), and the check after applying says if the LUT is missing.
+     */
+    var AUTOFILL_PS1 = [
+        "param([string]$Lut, [string]$Flag)",
+        "$ErrorActionPreference = 'SilentlyContinue'",
+        "Add-Type -AssemblyName System.Windows.Forms",
+        "Add-Type -TypeDefinition @'",
+        "using System; using System.Text; using System.Runtime.InteropServices;",
+        "public static class ColorMatchWin {",
+        "  [DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow();",
+        "  [DllImport(\"user32.dll\", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);",
+        "  [DllImport(\"user32.dll\")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);",
+        "}",
+        "'@",
+        "$deadline = (Get-Date).AddSeconds(25)",
+        "while ((Get-Date) -lt $deadline) {",
+        "  if (Test-Path -LiteralPath $Flag) { exit }",
+        "  $h = [ColorMatchWin]::GetForegroundWindow()",
+        "  if ($h -ne [IntPtr]::Zero) {",
+        "    $sb = New-Object System.Text.StringBuilder 64",
+        "    [void][ColorMatchWin]::GetClassName($h, $sb, 64)",
+        "    if ($sb.ToString() -eq '#32770') {",
+        "      $owner = 0",
+        "      [void][ColorMatchWin]::GetWindowThreadProcessId($h, [ref]$owner)",
+        "      $p = Get-Process -Id $owner",
+        "      if ($p -and $p.ProcessName -like 'AfterFX*') {",
+        "        Start-Sleep -Milliseconds 500",
+        "        [System.Windows.Forms.Clipboard]::SetText($Lut)",
+        "        [System.Windows.Forms.SendKeys]::SendWait('^a')",
+        "        [System.Windows.Forms.SendKeys]::SendWait('^v')",
+        "        Start-Sleep -Milliseconds 200",
+        "        [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')",
+        "        exit",
+        "      }",
+        "    }",
+        "  }",
+        "  Start-Sleep -Milliseconds 150",
+        "}"
+    ].join("\n");
+
+    var AUTOFILL_VBS = [
+        "' Starts the ColorMatch helper hidden, without waiting for it.",
+        "Set a = WScript.Arguments",
+        "q = Chr(34)",
+        "CreateObject(\"WScript.Shell\").Run \"powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File \" & q & a(0) & q & \" -Lut \" & q & a(1) & q & \" -Flag \" & q & a(2) & q, 0, False"
+    ].join("\n");
+
+    var AUTOFILL_APPLESCRIPT = [
+        "on run argv",
+        "  set lutPath to item 1 of argv",
+        "  set flagPath to item 2 of argv",
+        "  repeat 160 times",
+        "    if (do shell script \"test -e \" & quoted form of flagPath & \" && echo y || echo n\") is \"y\" then return",
+        "    try",
+        "      tell application \"System Events\"",
+        "        set p to first application process whose frontmost is true",
+        "        if name of p starts with \"After Effects\" then",
+        "          set w to window 1 of p",
+        "          if (subrole of w is \"AXDialog\") or ((count of sheets of w) > 0) then",
+        "            delay 0.5",
+        "            keystroke \"g\" using {command down, shift down}",
+        "            delay 0.7",
+        "            keystroke lutPath",
+        "            delay 0.4",
+        "            keystroke return",
+        "            delay 0.9",
+        "            keystroke return",
+        "            return",
+        "          end if",
+        "        end if",
+        "      end tell",
+        "    end try",
+        "    delay 0.15",
+        "  end repeat",
+        "end run"
+    ].join("\n");
+
+    function shellQuote(t) { return "'" + String(t).replace(/'/g, "'\\''") + "'"; }
+
+    // Starts the helper. Returns a function that tells it to stop, or null if it couldn't start.
+    function startLutAutoFill(cubeFile, log) {
+        try {
+            var tmp = Folder.temp.fsName, isWin = $.os.indexOf("Windows") !== -1;
+            var flag = new File(tmp + "/ColorMatch_autofill.stop");
+            if (flag.exists) { flag.remove(); }
+            if (isWin) {
+                var ps1 = new File(tmp + "/ColorMatch_autofill.ps1"), vbs = new File(tmp + "/ColorMatch_autofill.vbs");
+                writeAsciiFile(ps1, AUTOFILL_PS1, true);
+                writeAsciiFile(vbs, AUTOFILL_VBS, true);
+                system.callSystem("wscript.exe //B //Nologo \"" + vbs.fsName + "\" \"" + ps1.fsName + "\" \"" +
+                    cubeFile.fsName + "\" \"" + flag.fsName + "\"");
+            } else {
+                var scpt = new File(tmp + "/ColorMatch_autofill.applescript");
+                writeAsciiFile(scpt, AUTOFILL_APPLESCRIPT, false);
+                copyToClipboard(cubeFile.fsName);
+                system.callSystem("osascript " + shellQuote(scpt.fsName) + " " + shellQuote(cubeFile.fsName) + " " +
+                    shellQuote(flag.fsName) + " > /dev/null 2>&1 &");
+            }
+            return function () {
+                try { writeAsciiFile(flag, "stop", false); } catch (e) { /* the helper times out anyway */ }
+            };
+        } catch (err) {
+            if (log) { log("   (couldn't start the file-box helper: " + err.message + ")"); }
+            return null;
+        }
+    }
+
+    // One-time note for Mac users about the Accessibility permission the helper needs.
+    function explainMacAutoFillOnce() {
+        if ($.os.indexOf("Windows") !== -1) { return; }
+        var sec = "ColorMatchGrader", key = "macAutoFillExplained";
+        try { if (app.settings.haveSetting(sec, key)) { return; } } catch (e) { return; }
+        alert("ColorMatch Grader fills in After Effects' LUT file box for you.\n\nThe first time, macOS may ask " +
+            "to let After Effects / osascript control your computer (System Settings > Privacy & Security > " +
+            "Accessibility). Allow it once and the LUT is loaded automatically from then on.\n\nIf the file box " +
+            "stays open, paste the path (it's on your clipboard) or pick the file shown in the panel's log.", SCRIPT_NAME);
+        try { app.settings.saveSetting(sec, key, "1"); } catch (e2) { /* ignore */ }
+    }
+
     /*
      * Adds Apply Color LUT for a LUT file. After Effects doesn't let scripts set the LUT path, and
-     * it asks for the file itself when the effect is added, so the user is told exactly which file
-     * to pick first. Returns false if this copy of AE has no Apply Color LUT.
+     * it asks for the file itself when the effect is added. With autoFill the helper above answers
+     * that file box; without it, the user is told exactly which file to pick first.
+     * Returns false if this copy of AE has no Apply Color LUT.
      */
-    function addLutEffect(layer, cubeFile) {
+    function addLutEffect(layer, cubeFile, autoFill, log) {
         var mn = firstAddable(layer, LUT_EFFECT);
         if (!mn) { return false; }
-        var clip = copyToClipboard(cubeFile.fsName);
-        alert("After Effects will now ask you for a LUT file.\n\nPick this one:\n\n" + cubeFile.fsName +
-            (clip ? "\n\n(The path is on your clipboard: paste it into the File name box.)" : ""),
-            SCRIPT_NAME);
-        var e = effectsOf(layer).addProperty(mn);
-        e.name = FX.LUT;
+        var stop = null;
+        if (autoFill) {
+            explainMacAutoFillOnce();
+            stop = startLutAutoFill(cubeFile, log);
+        }
+        if (!stop) {
+            var clip = copyToClipboard(cubeFile.fsName);
+            alert("After Effects will now ask you for a LUT file.\n\nPick this one:\n\n" + cubeFile.fsName +
+                (clip ? "\n\n(The path is on your clipboard: paste it into the File name box.)" : ""),
+                SCRIPT_NAME);
+        }
+        try {
+            var e = effectsOf(layer).addProperty(mn);
+            e.name = FX.LUT;
+        } finally {
+            if (stop) { stop(); }
+        }
         return true;
+    }
+
+    /*
+     * "Keep it crisp (HD look)": the grade is calculated and stored in 16 bits per channel (so
+     * smooth skies and skin don't break into bands), and a gentle Unsharp Mask brings back the
+     * fine detail a colour change can soften. Small radius and a threshold, so it sharpens edges
+     * and texture, not noise.
+     */
+    function useHighBitDepth(log) {
+        try {
+            if (app.project.bitsPerChannel === 8) {
+                app.project.bitsPerChannel = 16;
+                log("   project switched to 16 bits per channel (smoother gradients, no banding)");
+            }
+        } catch (e) { /* not important enough to stop for */ }
+    }
+
+    function addCrisp(layer, log) {
+        var mn = firstAddable(layer, CRISP_EFFECT);
+        if (!mn) { log("   (no Unsharp Mask or Sharpen effect available - skipped the crisp detail)"); return null; }
+        var e = effectsOf(layer).addProperty(mn);
+        e.name = FX.CRISP;
+        if (/Unsharp/.test(mn)) {
+            setProp(e, mn === "Unsharp Mask" ? null : mn + "-0001", "Amount", 1, CFG.crisp.amount);
+            setProp(e, mn === "Unsharp Mask" ? null : mn + "-0002", "Radius", 2, CFG.crisp.radius);
+            setProp(e, mn === "Unsharp Mask" ? null : mn + "-0003", "Threshold", 3, CFG.crisp.threshold);
+            log("   crisp detail: Unsharp Mask amount " + CFG.crisp.amount + ", radius " + CFG.crisp.radius +
+                ", threshold " + CFG.crisp.threshold);
+        } else {
+            setProp(e, mn === "Sharpen" ? null : mn + "-0001", "Sharpen Amount", 1, CFG.crisp.sharpen);
+            log("   crisp detail: Sharpen " + CFG.crisp.sharpen + " (Unsharp Mask isn't available)");
+        }
+        return e;
     }
 
     // =============================================================================================
@@ -1249,10 +1831,16 @@
         planClipFrames(job, comp, layer, Q, M, "Reading '" + name + "'", "measuring clip", false);
         job.add("Tidying up", function () { endMeasure(comp, M); }, { phase: "measuring clip" });
 
-        job.add("Building the colour transfer for '" + name + "'", function () {
+        job.add("Comparing '" + name + "' with the reference", function () {
             if (!L.tb) {
                 L.before = computeStats(M.samples);
-                L.tb = new TransferBuilder(M.samples, S.ref.samples, Q.iterations);
+                if (opts.method === "full") {
+                    log("   method: Full - copies the reference's whole colour spread");
+                    L.tb = new TransferBuilder(M.samples, S.ref.samples, Q.iterations);
+                } else {
+                    log("   method: Smart - matches colour by colour (skin to skin, shadows to shadows, sky to sky)");
+                    L.tb = new SmartBuilder(M.samples, S.ref.samples, { families: Q.families });
+                }
             }
             return L.tb.step();
         }, { phase: "LUT maths" });
@@ -1285,7 +1873,8 @@
         job.add("Applying the grade to '" + name + "'", function () {
             removeOurEffects(layer);
             var target = opts.useAdjustmentLayer ? makeAdjustmentLayer(comp, layer) : layer;
-            if (!addLutEffect(target, L.file)) {
+            if (opts.crisp) { useHighBitDepth(log); }
+            if (!addLutEffect(target, L.file, opts.autoFillLut, log)) {
                 if (target !== layer) { target.remove(); }
                 throw new Error("This copy of After Effects has no Apply Color LUT effect. " +
                     "Use 'Editable effects', or load the .cube file in Lumetri Color > Creative > Look.");
@@ -1320,6 +1909,7 @@
                         "' is the last effect on the layer and uses the file above.");
                 }
             }
+            if (opts.crisp) { addCrisp(target, log); }
         }, { undo: "apply grade", phase: "applying" });
     }
 
@@ -1355,8 +1945,10 @@
             removeOurEffects(layer);
             var P = blendParams(L.solver.params, opts.strength);
             var target = opts.useAdjustmentLayer ? makeAdjustmentLayer(comp, layer) : layer;
+            if (opts.crisp) { useHighBitDepth(log); }
             createGradeEffects(target, L.opts, null);
             applyParams(target, P, L.opts);
+            if (opts.crisp) { addCrisp(target, log); }
             made.push(target);
             log("   before: black " + fmt3(L.before.lo) + "  white " + fmt3(L.before.hi) +
                 "  mid " + fmt(L.before.medLuma) + "  chroma " + fmt(L.before.chroma, 3));
@@ -1552,20 +2144,39 @@
         var rbExact = modeRow.add("radiobutton", undefined, "Exact match (3D LUT)");
         var rbEffects = modeRow.add("radiobutton", undefined, "Editable effects");
         rbExact.value = true;
-        rbExact.helpTip = "Closest match. Matches the whole spread of colours and applies it as one " +
-            "Apply Color LUT effect. AE will ask you to pick the LUT file the script writes.";
+        rbExact.helpTip = "Closest match. Compares your clip with the reference and applies the result as one " +
+            "Apply Color LUT effect (the script loads the LUT file it writes for you).";
         rbEffects.helpTip = "A grade made of Levels, Channel Mixer, Color Balance and Vibrance that " +
             "you can tweak and keyframe afterwards. Close, but not as exact.";
 
         var exactGroup = optPanel.add("group");
-        exactGroup.add("statictext", undefined, "LUT size:");
-        var lutSizeDd = exactGroup.add("dropdownlist", undefined, []);
+        exactGroup.orientation = "column";
+        exactGroup.alignChildren = ["left", "top"];
+        exactGroup.spacing = 4;
+        var methodRow = exactGroup.add("group");
+        methodRow.add("statictext", undefined, "Method:");
+        var methodDd = methodRow.add("dropdownlist", undefined, []);
+        methodDd.add("item", "Smart (natural, colour by colour)");
+        methodDd.add("item", "Full (copy the whole colour spread)");
+        methodDd.selection = 0;
+        methodDd.helpTip = "Smart compares the two shots part by part: skin is matched to the reference's skin, " +
+            "shadows to its shadows, skies and backgrounds to similar colours, and skin is protected from odd " +
+            "tints. Tones are changed without crushing detail. Looks natural, not 'slapped on'.\n\n" +
+            "Full copies the reference's whole colour spread onto the clip, as exactly as possible. Strongest " +
+            "match, but can push colours where they don't belong when the two shots have different content.";
+        var lutRow = exactGroup.add("group");
+        lutRow.add("statictext", undefined, "LUT size:");
+        var lutSizeDd = lutRow.add("dropdownlist", undefined, []);
         for (var ls = 0; ls < CFG.lutSizes.length; ls++) {
             var n3 = CFG.lutSizes[ls];
             lutSizeDd.add("item", n3 + " x " + n3 + " x " + n3);
             if (n3 === CFG.defaultLutSize) { lutSizeDd.selection = ls; }
         }
         lutSizeDd.helpTip = "33 is the usual size. 17 is quicker to build.";
+        var cbAutoFill = exactGroup.add("checkbox", undefined, "Load the LUT automatically (fill in AE's file box)");
+        cbAutoFill.value = true;
+        cbAutoFill.helpTip = "After Effects always opens a file box for Apply Color LUT. With this on, a small helper " +
+            "fills it in and presses Enter for you. Turn it off to pick the file yourself.";
 
         var effGroup = optPanel.add("group");
         effGroup.orientation = "column";
@@ -1597,6 +2208,12 @@
         qualityDd.selection = DEFAULT_QUALITY;
         qualityDd.helpTip = "How much is measured. Fast: 1 frame of your clip, 2 of the reference. " +
             "Balanced: 2 and 3. Best: 3 and 5, with more sample points. Fast is several times quicker than Best.";
+
+        var cbCrisp = optPanel.add("checkbox", undefined, "Keep it crisp (HD look: 16-bit colour + fine detail)");
+        cbCrisp.value = true;
+        cbCrisp.helpTip = "Switches the project to 16 bits per channel so gradients (sky, skin) don't band, and adds " +
+            "a gentle Unsharp Mask after the grade to bring back fine detail. For a real resolution increase, " +
+            "use 3. Upscale as well.";
 
         var putRow = optPanel.add("group");
         putRow.add("statictext", undefined, "Put the grade:");
@@ -1752,6 +2369,9 @@
             var opts = {
                 exact: rbExact.value,
                 lutSize: CFG.lutSizes[lutSizeDd.selection ? lutSizeDd.selection.index : 0],
+                method: (methodDd.selection && methodDd.selection.index === 1) ? "full" : "smart",
+                autoFillLut: cbAutoFill.value,
+                crisp: cbCrisp.value,
                 upscale: cbUpscale.value,
                 upscaleTarget: UPSCALE_TARGETS[upDd.selection ? upDd.selection.index : 0],
                 renderQueue: cbRenderQ.value,

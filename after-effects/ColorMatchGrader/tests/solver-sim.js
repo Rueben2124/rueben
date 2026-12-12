@@ -119,6 +119,14 @@ ok = run("levels + brightness only", { tint: 0.3, sat: 1.0 }, Object.assign({}, 
   const cmpOk = wLut < wEff;
   console.log(`${cmpOk ? "PASS" : "FAIL"}  whole colour spread: LUT closer than effects  raw ${wRaw.toFixed(4)}, effects ${wEff.toFixed(4)}, LUT ${wLut.toFixed(4)}`);
   ok = ok && cmpOk;
+  // Smart mode on the same plain "film look": it limits contrast and colour moves, so it is
+  // looser than Full, but it must still get most of the way there.
+  const Ts2 = C.buildSmartTransfer(clip, refImg, { families: C.QUALITY[1].families });
+  const lSmart = C.buildLut(Ts2, 33, 1, C.CFG.lutSmooth), gSmart = clip.map(p => C.sampleLut(lSmart, p).map(q8));
+  const wSmart = sliced(gSmart, refImg), aSmart = C.statDistance(C.computeStats(gSmart), ref);
+  const smOk = wSmart < wRaw * 0.5 && aSmart < before * 0.4;
+  console.log(`${smOk ? "PASS" : "FAIL"}  Smart on a plain film look gets most of the way  spread ${wRaw.toFixed(4)} -> ${wSmart.toFixed(4)}, difference ${before.toFixed(3)} -> ${aSmart.toFixed(3)}`);
+  ok = ok && smOk;
   // Matching an image to itself must give (almost) a "do nothing" LUT.
   const Tid = C.buildTransfer(clip, clip, C.QUALITY[1].iterations);
   const lid = C.buildLut(Tid, 17, 1, C.CFG.lutSmooth);
@@ -144,6 +152,77 @@ ok = run("levels + brightness only", { tint: 0.3, sat: 1.0 }, Object.assign({}, 
   const cubeOk = lines.includes("LUT_3D_SIZE 33") && lines.filter(l => /^[\d.]+ [\d.]+ [\d.]+$/.test(l)).length === 33 ** 3 && lines[0] === "TITLE \"test 'lut'\"";
   console.log(`${cubeOk ? "PASS" : "FAIL"}  .cube file format (${lines.length} lines)`);
   ok = ok && cubeOk;
+}
+
+// ---- Smart vs Full on a portrait matched to a mostly-teal film still ----
+{
+  seed = 99;
+  const J = (base, amt) => base.map(v => clamp01(v * (1 + (rnd() - 0.5) * amt)));
+  const portrait = [], still = [];
+  for (let i = 0; i < 1200; i++) {
+    const r = rnd(), l = rnd();
+    if (r < 0.35) portrait.push({ part: "skin", rgb: J([0.88, 0.68, 0.58].map(v => v * (0.6 + 0.4 * l)), 0.08) });
+    else if (r < 0.75) portrait.push({ part: "grey", rgb: J([1, 1, 1].map(v => v * (0.12 + 0.6 * l)), 0.04) });
+    else portrait.push({ part: "sky", rgb: J([0.5, 0.65, 0.9].map(v => v * (0.8 + 0.2 * l)), 0.05) });
+  }
+  for (let i = 0; i < 1600; i++) {
+    const r = rnd(), l = rnd();
+    if (r < 0.55) still.push(J([0.16, 0.42, 0.47].map(v => v * (0.25 + 1.0 * l)), 0.08));        // teal set
+    else if (r < 0.70) still.push(J([0.92, 0.62, 0.45].map(v => v * (0.6 + 0.4 * l)), 0.08));     // warm skin
+    else if (r < 0.85) still.push(J([1.0, 0.86, 0.62].map(v => v * (0.85 + 0.15 * l)), 0.04));    // warm highlights
+    else still.push(J([0.03, 0.09, 0.11].map(v => v * (0.5 + l)), 0.1));                           // teal shadows
+  }
+  const clipPx = portrait.map(p => p.rgb.map(q8)), refPx = still.map(p => p.map(q8));
+  const hue = (rgb) => { const o = C.toOklab(rgb); return Math.atan2(o[2], o[1]) * 180 / Math.PI; };
+  const meanHue = (list) => { let a = 0, b = 0; for (const p of list) { const o = C.toOklab(p); a += o[1]; b += o[2]; } return Math.atan2(b, a) * 180 / Math.PI; };
+  const meanAB = (list) => { let a = 0, b = 0; for (const p of list) { const o = C.toOklab(p); a += o[1]; b += o[2]; } return [a / list.length, b / list.length]; };
+  const angle = (x, y) => { let d = Math.abs(x - y) % 360; return d > 180 ? 360 - d : d; };
+  const refSkinHue = meanHue(still.slice(0).filter((p, i) => { const o = C.toOklab(p); return C.isSkinTone(o[0], o[1], o[2]); }));
+  const tealAB = meanAB(refPx.filter(p => p[2] > p[0] && C.luma(...p) > 0.12));
+  const results = {};
+  for (const [name, T] of [["Full", C.buildTransfer(clipPx, refPx, 8)], ["Smart", C.buildSmartTransfer(clipPx, refPx, { families: 8 })]]) {
+    const lut = C.buildLut(T, 33, 1, 1);
+    const graded = clipPx.map(p => C.sampleLut(lut, p));
+    const part = (n) => graded.filter((_, i) => portrait[i].part === n);
+    const skinBefore = meanHue(clipPx.filter((_, i) => portrait[i].part === "skin"));
+    const skinAfter = meanHue(part("skin"));
+    // how many skin pixels end up looking teal/green (hue outside 0..110 degrees) = "slapped on"
+    const badSkin = part("skin").filter(p => { const h = hue(p); return h < 0 || h > 110; }).length / part("skin").length;
+    const skyAB = meanAB(part("sky")), skyBefore = meanAB(clipPx.filter((_, i) => portrait[i].part === "sky"));
+    const dist = (u, v) => Math.hypot(u[0] - v[0], u[1] - v[1]);
+    // tone: smallest slope of output brightness along a grey ramp (low = crushed detail)
+    let minSlope = 9; let prev = null;
+    for (let k = 1; k <= 30; k++) { const g = 0.05 + 0.9 * k / 30; const o = C.toOklab(C.sampleLut(lut, [g, g, g]))[0]; const i0 = C.toOklab([g, g, g])[0];
+      if (prev) minSlope = Math.min(minSlope, (o - prev[0]) / (i0 - prev[1])); prev = [o, i0]; }
+    results[name] = { skinShift: angle(skinAfter, skinBefore), skinVsRef: angle(skinAfter, refSkinHue), badSkin, skyToTeal: dist(skyAB, tealAB) / dist(skyBefore, tealAB), minSlope,
+      stat: C.statDistance(C.computeStats(graded.map(p => p.map(q8))), C.computeStats(refPx)) };
+    const r = results[name];
+    console.log(`      ${name.padEnd(5)}: skin hue moved ${r.skinShift.toFixed(1)} deg (now ${r.skinVsRef.toFixed(1)} deg from the still's skin), skin turned teal/green ${(100 * r.badSkin).toFixed(0)}%, sky distance to teal x${r.skyToTeal.toFixed(2)}, flattest tone slope ${r.minSlope.toFixed(2)}, stat difference ${r.stat.toFixed(3)}`);
+  }
+  const sm = results.Smart, fu = results.Full;
+  const t1 = sm.badSkin < 0.02 && sm.badSkin <= fu.badSkin;
+  console.log(`${t1 ? "PASS" : "FAIL"}  Smart keeps skin looking like skin (teal/green skin: Smart ${(100 * sm.badSkin).toFixed(0)}%, Full ${(100 * fu.badSkin).toFixed(0)}%)`);
+  const t2 = sm.skinVsRef < 25;
+  console.log(`${t2 ? "PASS" : "FAIL"}  Smart moves skin to within 25 deg of the still's skin hue (${sm.skinVsRef.toFixed(1)} deg)`);
+  const t3 = sm.skyToTeal < 0.8;
+  console.log(`${t3 ? "PASS" : "FAIL"}  Smart still pushes the sky towards the still's teal (distance x${sm.skyToTeal.toFixed(2)})`);
+  const t4 = sm.minSlope >= 0.35;
+  console.log(`${t4 ? "PASS" : "FAIL"}  Smart never flattens the tones below slope 0.35 (no crushed detail; Full: ${fu.minSlope.toFixed(2)}): ${sm.minSlope.toFixed(2)}`);
+  const raw = C.statDistance(C.computeStats(clipPx), C.computeStats(refPx));
+  const t4b = sm.stat < raw * 0.7;
+  console.log(`${t4b ? "PASS" : "FAIL"}  Smart still moves the overall look towards the still (difference ${raw.toFixed(3)} -> ${sm.stat.toFixed(3)})`);
+  ok = ok && t1 && t2 && t3 && t4 && t4b;
+  // Oklab round trip
+  let worst = 0; for (let i = 0; i < 500; i++) { const c = [rnd(), rnd(), rnd()]; const b = C.fromOklab(C.toOklab(c)); worst = Math.max(worst, ...b.map((v, k) => Math.abs(v - c[k]))); }
+  const t5 = worst < 1e-3;
+  console.log(`${t5 ? "PASS" : "FAIL"}  Oklab conversion round trip (worst error ${worst.toExponential(1)})`);
+  ok = ok && t5;
+  // Same image in -> near-neutral Smart LUT
+  const Ts = C.buildSmartTransfer(clipPx, clipPx, { families: 8 }); const ls = C.buildLut(Ts, 17, 1, 1);
+  let dev = 0; for (let i = 0; i < 17 ** 3; i++) { const r = i % 17, g = Math.floor(i / 17) % 17, b = Math.floor(i / 289); dev = Math.max(dev, Math.abs(ls.data[i*3]-r/16), Math.abs(ls.data[i*3+1]-g/16), Math.abs(ls.data[i*3+2]-b/16)); }
+  const t6 = dev < 0.01;
+  console.log(`${t6 ? "PASS" : "FAIL"}  Smart: same image in = near-neutral LUT (max shift ${dev.toFixed(3)})`);
+  ok = ok && t6;
 }
 
 // Letterbox removal: a 16x9 grid whose top and bottom 2 rows are black bars.
