@@ -135,6 +135,14 @@
         ["Detail-preserving Upscale", UPSCALE_EFFECT[0]]
     ];
 
+    // Quality presets: how much is measured. Fast is several times quicker than Best.
+    var QUALITY = [
+        { label: "Fast", gridX: 10, exactGridX: 16, refFrames: 2, clipFrames: 1, passes: 3, iterations: 6, lutCompute: 17 },
+        { label: "Balanced", gridX: 12, exactGridX: 24, refFrames: 3, clipFrames: 2, passes: 4, iterations: 8, lutCompute: 25 },
+        { label: "Best", gridX: 16, exactGridX: 32, refFrames: 5, clipFrames: 3, passes: 5, iterations: 10, lutCompute: 33 }
+    ];
+    var DEFAULT_QUALITY = 1;
+
     var CFG = {
         gridX: 16,          // sample columns across the frame (rows follow the aspect ratio)
         gridYMin: 6,
@@ -150,20 +158,22 @@
         gammaMin: 0.33, gammaMax: 3.0,    // Levels gamma limits
         tintK0: 300,        // first guess: Color Balance units per 1.0 of tint error
         satK0: 250,         // first guess: Vibrance saturation units per 1.0 of chroma error
-        defaultPasses: 5,
         // Exact match (3D LUT)
-        exactGridX: 32,     // denser sampling for the colour-distribution transfer
-        exactGridYMax: 24,
-        lutIterations: 10,  // rounds of rotate-and-match
+        exactGridYMax: 20,
         lutKnots: 24,       // points on each 1D remapping curve (fewer = smoother)
         lutQLo: 0.01,       // percentile range the curves are built from (ignores stray pixels)
         lutQHi: 0.99,
         lutTable: 256,      // each curve is stored as a lookup table of this many steps
         lutSmooth: 1,       // smoothing passes over the finished LUT (stops banding)
+        lutComputeSize: 25, // the transfer is evaluated on this grid, then resized to the LUT size
+        cubeLinesPerStep: 6000,
+        histBins: 1024,     // histogram resolution used for percentiles
+        // Keeping After Effects responsive: work runs in slices with breaks in between.
+        sliceMs: 250,       // longest slice of work before handing control back to AE
+        tickDelayMs: 15,    // break between slices
+        measureMaxWidth: 960,   // while measuring, comps render at reduced resolution down to ~this width
         lutSizes: [17, 25, 33],
-        defaultLutSize: 33,
-        defaultRefFrames: 5,
-        defaultClipFrames: 3
+        defaultLutSize: 33
     };
 
     // =============================================================================================
@@ -183,6 +193,33 @@
         if (n === 0) { return 0; }
         var x = p * (n - 1), i = Math.floor(x), f = x - i;
         return (i + 1 < n) ? sorted[i] * (1 - f) + sorted[i + 1] * f : sorted[i];
+    }
+
+    /*
+     * Percentiles without sorting: count the values into a fine histogram, then walk it.
+     * ExtendScript sorts slowly; this is one pass over the data. qs must be in ascending order.
+     * Accurate to 1/CFG.histBins of the value range, far finer than 8-bit colour.
+     */
+    function quantiles(values, qs) {
+        var n = values.length, lo = Infinity, hi = -Infinity, k, out = [];
+        for (k = 0; k < n; k++) { var v = values[k]; if (v < lo) { lo = v; } if (v > hi) { hi = v; } }
+        if (n === 0) { for (k = 0; k < qs.length; k++) { out.push(0); } return out; }
+        if (hi - lo < 1e-9) { for (k = 0; k < qs.length; k++) { out.push(lo); } return out; }
+        var B = CFG.histBins, h = new Array(B), scale = B / (hi - lo), b;
+        for (b = 0; b < B; b++) { h[b] = 0; }
+        for (k = 0; k < n; k++) {
+            b = Math.floor((values[k] - lo) * scale);
+            h[b >= B ? B - 1 : b]++;
+        }
+        var cum = 0, qi = 0;
+        b = 0;
+        for (qi = 0; qi < qs.length; qi++) {
+            var target = qs[qi] * n;
+            while (b < B - 1 && cum + h[b] < target) { cum += h[b]; b++; }
+            var f = h[b] > 0 ? clamp((target - cum) / h[b], 0, 1) : 0;
+            out.push(lo + (b + f) / scale);
+        }
+        return out;
     }
 
     function zoneMean(list) {
@@ -208,19 +245,19 @@
             throw new Error("Only " + n + " usable colour samples were found (need " +
                 CFG.minSamples + "). Is the layer visible / opaque at the sampled times?");
         }
-        var ch = [[], [], []], L = new Array(n), Ls = new Array(n), chromaSum = 0, mean = [0, 0, 0];
+        var ch = [new Array(n), new Array(n), new Array(n)], L = new Array(n), chromaSum = 0, mean = [0, 0, 0];
         for (k = 0; k < n; k++) {
             var s = samples[k];
-            ch[0].push(s[0]); ch[1].push(s[1]); ch[2].push(s[2]);
+            ch[0][k] = s[0]; ch[1][k] = s[1]; ch[2][k] = s[2];
             mean[0] += s[0]; mean[1] += s[1]; mean[2] += s[2];
             L[k] = luma(s[0], s[1], s[2]);
-            Ls[k] = L[k];
             chromaSum += Math.max(s[0], s[1], s[2]) - Math.min(s[0], s[1], s[2]);
         }
-        for (c = 0; c < 3; c++) { ch[c].sort(numSort); mean[c] /= n; }
-        Ls.sort(numSort);
+        for (c = 0; c < 3; c++) { mean[c] /= n; }
+        var cq = [], lq = quantiles(L, [CFG.loPct, 0.25, 0.5, 0.75, CFG.hiPct]);
+        for (c = 0; c < 3; c++) { cq.push(quantiles(ch[c], [CFG.loPct, CFG.hiPct])); }
 
-        var l25 = percentile(Ls, 0.25), l75 = percentile(Ls, 0.75);
+        var l25 = lq[1], l75 = lq[3];
         var sh = [], mid = [], hl = [];
         for (k = 0; k < n; k++) {
             if (L[k] <= l25) { sh.push(samples[k]); }
@@ -234,11 +271,11 @@
         var mids = zoneMean(mid);
         var st = {
             n: n,
-            lo: [percentile(ch[0], CFG.loPct), percentile(ch[1], CFG.loPct), percentile(ch[2], CFG.loPct)],
-            hi: [percentile(ch[0], CFG.hiPct), percentile(ch[1], CFG.hiPct), percentile(ch[2], CFG.hiPct)],
-            medLuma: percentile(Ls, 0.5),
-            lumaLo: percentile(Ls, CFG.loPct),
-            lumaHi: percentile(Ls, CFG.hiPct),
+            lo: [cq[0][0], cq[1][0], cq[2][0]],
+            hi: [cq[0][1], cq[1][1], cq[2][1]],
+            medLuma: lq[2],
+            lumaLo: lq[0],
+            lumaHi: lq[4],
             mean: mean,
             shadows: zoneMean(sh),
             mids: mids,
@@ -477,26 +514,26 @@
      * move by the same amount instead of being stretched.
      */
     function makeAxisMap(ps, pr) {
-        var a = ps.slice(0).sort(numSort), r = pr.slice(0).sort(numSort);
-        var xs = [], ys = [], k, K = CFG.lutKnots;
+        var K = CFG.lutKnots, qs = [], k;
+        for (k = 0; k < K; k++) { qs.push(CFG.lutQLo + (CFG.lutQHi - CFG.lutQLo) * k / (K - 1)); }
+        var qa = quantiles(ps, qs), qr = quantiles(pr, qs), xs = [], ys = [];
         for (k = 0; k < K; k++) {
-            var q = CFG.lutQLo + (CFG.lutQHi - CFG.lutQLo) * k / (K - 1);
-            var x = percentile(a, q), y = percentile(r, q);
-            if (xs.length > 0 && x <= xs[xs.length - 1] + 1e-4) {     // flat spot: merge knots
-                ys[ys.length - 1] = (ys[ys.length - 1] + y) / 2;
+            if (xs.length > 0 && qa[k] <= xs[xs.length - 1] + 1e-4) {    // flat spot: merge knots
+                ys[ys.length - 1] = (ys[ys.length - 1] + qr[k]) / 2;
                 continue;
             }
-            xs.push(x); ys.push(y);
+            xs.push(qa[k]); ys.push(qr[k]);
         }
         if (xs.length < 2) {                                          // no spread: just shift
-            return { lo: 0, hi: 1, step: 1, d: [ys.length ? ys[0] - xs[0] : 0, ys.length ? ys[0] - xs[0] : 0] };
+            var sh = ys.length ? ys[0] - xs[0] : 0;
+            return { lo: 0, hi: 1, step: 1, d: [sh, sh] };
         }
-        var lo = xs[0], hi = xs[xs.length - 1], T = CFG.lutTable, d = [], j = 0, t;
+        var lo = xs[0], hi = xs[xs.length - 1], T = CFG.lutTable, d = new Array(T), j = 0, t;
         for (t = 0; t < T; t++) {
             var xv = lo + (hi - lo) * t / (T - 1);
             while (j < xs.length - 2 && xv > xs[j + 1]) { j++; }
             var f = clamp((xv - xs[j]) / (xs[j + 1] - xs[j]), 0, 1);
-            d.push(ys[j] + f * (ys[j + 1] - ys[j]) - xv);
+            d[t] = ys[j] + f * (ys[j + 1] - ys[j]) - xv;
         }
         return { lo: lo, hi: hi, step: (hi - lo) / (T - 1), d: d };
     }
@@ -511,34 +548,47 @@
         return m.d[i] * (1 - f) + m.d[i + 1] * f;
     }
 
-    // Moves one colour through one round (three perpendicular directions).
+    // Moves one colour (array, changed in place) through one round of three directions.
     function applyStep(step, c) {
         for (var a = 0; a < 3; a++) {
-            var ax = step.axes[a], s = mapShift(step.maps[a], dot3(c, ax));
+            var ax = step.axes[a], s = mapShift(step.maps[a], c[0] * ax[0] + c[1] * ax[1] + c[2] * ax[2]);
             c[0] += s * ax[0]; c[1] += s * ax[1]; c[2] += s * ax[2];
         }
     }
 
     /*
      * Builds the transfer from the clip's samples `src` to the reference's samples `ref` (both
-     * lists of [r,g,b]). Returns { steps: [...] }; applyTransfer() runs any colour through it.
+     * lists of [r,g,b]), one round per step() call so the work can be spread out. step() returns
+     * true when all rounds are done; result() is then { steps: [...] }.
      */
-    function buildTransfer(src, ref, iterations) {
-        var bases = transferBases(iterations), steps = [], cur = [], it, k, a;
-        for (k = 0; k < src.length; k++) { cur.push([src[k][0], src[k][1], src[k][2]]); }
-        for (it = 0; it < iterations; it++) {
-            var axes = bases[it], maps = [];
-            for (a = 0; a < 3; a++) {
-                var ps = [], pr = [];
-                for (k = 0; k < cur.length; k++) { ps.push(dot3(cur[k], axes[a])); }
-                for (k = 0; k < ref.length; k++) { pr.push(dot3(ref[k], axes[a])); }
-                maps.push(makeAxisMap(ps, pr));
-            }
-            var step = { axes: axes, maps: maps };
-            for (k = 0; k < cur.length; k++) { applyStep(step, cur[k]); }
-            steps.push(step);
+    function TransferBuilder(src, ref, iterations) {
+        this.cur = [];
+        for (var k = 0; k < src.length; k++) { this.cur.push([src[k][0], src[k][1], src[k][2]]); }
+        this.ref = ref;
+        this.bases = transferBases(iterations);
+        this.n = iterations;
+        this.steps = [];
+    }
+    TransferBuilder.prototype.step = function () {
+        if (this.steps.length >= this.n) { return true; }
+        var axes = this.bases[this.steps.length], maps = [], a, k, cur = this.cur, ref = this.ref;
+        for (a = 0; a < 3; a++) {
+            var ax = axes[a], ps = new Array(cur.length), pr = new Array(ref.length);
+            for (k = 0; k < cur.length; k++) { ps[k] = cur[k][0] * ax[0] + cur[k][1] * ax[1] + cur[k][2] * ax[2]; }
+            for (k = 0; k < ref.length; k++) { pr[k] = ref[k][0] * ax[0] + ref[k][1] * ax[1] + ref[k][2] * ax[2]; }
+            maps.push(makeAxisMap(ps, pr));
         }
-        return { steps: steps };
+        var step = { axes: axes, maps: maps };
+        for (k = 0; k < cur.length; k++) { applyStep(step, cur[k]); }
+        this.steps.push(step);
+        return this.steps.length >= this.n;
+    };
+    TransferBuilder.prototype.result = function () { return { steps: this.steps }; };
+
+    function buildTransfer(src, ref, iterations) {
+        var tb = new TransferBuilder(src, ref, iterations);
+        while (!tb.step()) { /* keep going */ }
+        return tb.result();
     }
 
     function applyTransfer(T, rgb) {
@@ -548,66 +598,91 @@
     }
 
     /*
-     * Bakes the transfer into an N x N x N LUT (red changes fastest, as .cube files expect).
-     * strength 0..1 blends with "no change". The shifts are smoothed `smooth` times with a
-     * [1 2 1] filter along each axis, so neighbouring LUT points can't jump apart (no banding).
+     * Bakes the transfer into a LUT. The transfer is evaluated on a small M x M x M grid (one blue
+     * slice per step() call), smoothed, and then smoothly resized to the output size N in finish().
+     * The transfer is smooth, so this looks the same as evaluating every point of a big LUT, at a
+     * fraction of the work (17^3 = 4,913 points instead of 33^3 = 35,937).
      */
-    function buildLut(T, N, strength, smooth) {
-        var n3 = N * N * N, d = new Array(n3 * 3), r, g, b, i, c, pass, axis;
-        for (b = 0; b < N; b++) {
-            for (g = 0; g < N; g++) {
-                for (r = 0; r < N; r++) {
-                    var inp = [r / (N - 1), g / (N - 1), b / (N - 1)];
-                    var out = applyTransfer(T, inp);
-                    i = ((b * N + g) * N + r) * 3;
-                    d[i] = out[0] - inp[0]; d[i + 1] = out[1] - inp[1]; d[i + 2] = out[2] - inp[2];
-                }
+    function LutBaker(T, M) {
+        this.T = T; this.M = M; this.b = 0;
+        this.d = new Array(M * M * M * 3);
+    }
+    LutBaker.prototype.step = function () {
+        var M = this.M, b = this.b, steps = this.T.steps, d = this.d, g, r, s, c = [0, 0, 0];
+        if (b >= M) { return true; }
+        for (g = 0; g < M; g++) {
+            for (r = 0; r < M; r++) {
+                c[0] = r / (M - 1); c[1] = g / (M - 1); c[2] = b / (M - 1);
+                for (s = 0; s < steps.length; s++) { applyStep(steps[s], c); }
+                var i = ((b * M + g) * M + r) * 3;
+                d[i] = c[0] - r / (M - 1); d[i + 1] = c[1] - g / (M - 1); d[i + 2] = c[2] - b / (M - 1);
             }
         }
-        var strides = [3, N * 3, N * N * 3];
-        for (pass = 0; pass < smooth; pass++) {
-            for (axis = 0; axis < 3; axis++) {
-                var nd = new Array(n3 * 3), st = strides[axis];
-                for (b = 0; b < N; b++) {
-                    for (g = 0; g < N; g++) {
-                        for (r = 0; r < N; r++) {
-                            var pos = [r, g, b][axis];
-                            i = ((b * N + g) * N + r) * 3;
-                            var lo = pos > 0 ? i - st : i, hi = pos < N - 1 ? i + st : i;
-                            for (c = 0; c < 3; c++) { nd[i + c] = (d[lo + c] + 2 * d[i + c] + d[hi + c]) / 4; }
+        this.b++;
+        return this.b >= M;
+    };
+    // strength 0..1 blends with "no change"; `smooth` passes of a [1 2 1] filter along each axis
+    // stop neighbouring points jumping apart (no banding); N = output LUT size. finishStep() does
+    // the smoothing, then one blue slice of the output per call; it returns true when done.
+    LutBaker.prototype.finishStep = function (strength, smooth, N) {
+        var M = this.M, r, g, b, c, i;
+        if (!this.smoothed) {
+            var n3 = M * M * M, d = this.d, pass, axis, strides = [3, M * 3, M * M * 3];
+            for (pass = 0; pass < smooth; pass++) {
+                for (axis = 0; axis < 3; axis++) {
+                    var nd = new Array(n3 * 3), st = strides[axis];
+                    for (b = 0; b < M; b++) {
+                        for (g = 0; g < M; g++) {
+                            for (r = 0; r < M; r++) {
+                                var pos = (axis === 0) ? r : (axis === 1 ? g : b);
+                                i = ((b * M + g) * M + r) * 3;
+                                var lo = pos > 0 ? i - st : i, hi = pos < M - 1 ? i + st : i;
+                                for (c = 0; c < 3; c++) { nd[i + c] = (d[lo + c] + 2 * d[i + c] + d[hi + c]) / 4; }
+                            }
                         }
                     }
-                }
-                d = nd;
-            }
-        }
-        var data = new Array(n3 * 3);
-        for (b = 0; b < N; b++) {
-            for (g = 0; g < N; g++) {
-                for (r = 0; r < N; r++) {
-                    i = ((b * N + g) * N + r) * 3;
-                    data[i] = clamp(r / (N - 1) + strength * d[i], 0, 1);
-                    data[i + 1] = clamp(g / (N - 1) + strength * d[i + 1], 0, 1);
-                    data[i + 2] = clamp(b / (N - 1) + strength * d[i + 2], 0, 1);
+                    d = nd;
                 }
             }
+            this.small = { size: M, data: d };
+            this.out = new Array(N * N * N * 3);
+            this.ob = 0;
+            this.smoothed = true;
+            return false;
         }
-        return { size: N, data: data };
-    }
+        var data = this.out, sh = [0, 0, 0], x = [0, 0, 0];
+        b = this.ob;
+        for (g = 0; g < N; g++) {
+            for (r = 0; r < N; r++) {
+                x[0] = r / (N - 1); x[1] = g / (N - 1); x[2] = b / (N - 1);
+                trilinear(this.small, x, sh);
+                i = ((b * N + g) * N + r) * 3;
+                data[i] = clamp(x[0] + strength * sh[0], 0, 1);
+                data[i + 1] = clamp(x[1] + strength * sh[1], 0, 1);
+                data[i + 2] = clamp(x[2] + strength * sh[2], 0, 1);
+            }
+        }
+        this.ob++;
+        return this.ob >= N;
+    };
+    LutBaker.prototype.result = function (N) { return { size: N, data: this.out }; };
+    LutBaker.prototype.finish = function (strength, smooth, N) {
+        while (!this.finishStep(strength, smooth, N)) { /* keep going */ }
+        return this.result(N);
+    };
 
-    // Looks a colour up in a LUT with trilinear interpolation (used to predict the result).
-    function sampleLut(lut, rgb) {
-        var N = lut.size, m = N - 1, D = lut.data, p = [], f = [], c;
-        for (c = 0; c < 3; c++) {
-            var x = clamp(rgb[c], 0, 1) * m, i0 = Math.min(Math.floor(x), m - 1);
-            p.push(i0); f.push(x - i0);
-        }
-        var out = [0, 0, 0], dr, dg, db;
-        for (db = 0; db < 2; db++) {
-            for (dg = 0; dg < 2; dg++) {
-                for (dr = 0; dr < 2; dr++) {
-                    var w = (dr ? f[0] : 1 - f[0]) * (dg ? f[1] : 1 - f[1]) * (db ? f[2] : 1 - f[2]);
-                    var i = (((p[2] + db) * N + (p[1] + dg)) * N + (p[0] + dr)) * 3;
+    // Trilinear lookup in a grid { size, data }, written into `out`.
+    function trilinear(grid, rgb, out) {
+        var N = grid.size, m = N - 1, D = grid.data, p0, p1, p2, f0, f1, f2, x;
+        x = clamp(rgb[0], 0, 1) * m; p0 = Math.min(Math.floor(x), m - 1); f0 = x - p0;
+        x = clamp(rgb[1], 0, 1) * m; p1 = Math.min(Math.floor(x), m - 1); f1 = x - p1;
+        x = clamp(rgb[2], 0, 1) * m; p2 = Math.min(Math.floor(x), m - 1); f2 = x - p2;
+        out[0] = 0; out[1] = 0; out[2] = 0;
+        for (var db = 0; db < 2; db++) {
+            for (var dg = 0; dg < 2; dg++) {
+                for (var dr = 0; dr < 2; dr++) {
+                    var w = (dr ? f0 : 1 - f0) * (dg ? f1 : 1 - f1) * (db ? f2 : 1 - f2);
+                    var i = (((p2 + db) * N + (p1 + dg)) * N + (p0 + dr)) * 3;
                     out[0] += w * D[i]; out[1] += w * D[i + 1]; out[2] += w * D[i + 2];
                 }
             }
@@ -615,18 +690,43 @@
         return out;
     }
 
-    // The LUT as the text of a standard .cube file (Adobe / Resolve format).
-    function lutToCube(lut, title) {
-        var N = lut.size, D = lut.data, lines = [], i;
-        lines.push("TITLE \"" + String(title).replace(/"/g, "'") + "\"");
-        lines.push("# Made by " + SCRIPT_NAME + " " + VERSION);
-        lines.push("LUT_3D_SIZE " + N);
-        lines.push("DOMAIN_MIN 0.0 0.0 0.0");
-        lines.push("DOMAIN_MAX 1.0 1.0 1.0");
-        for (i = 0; i < N * N * N; i++) {
-            lines.push(D[i * 3].toFixed(6) + " " + D[i * 3 + 1].toFixed(6) + " " + D[i * 3 + 2].toFixed(6));
+    function buildLut(T, N, strength, smooth) {
+        var baker = new LutBaker(T, Math.min(N, CFG.lutComputeSize));
+        while (!baker.step()) { /* keep going */ }
+        return baker.finish(strength, smooth, N);
+    }
+
+    // Looks a colour up in a LUT (used to predict the result).
+    function sampleLut(lut, rgb) { return trilinear(lut, rgb, [0, 0, 0]); }
+
+    // Writes the LUT as the text of a standard .cube file (Adobe / Resolve format), a slice of
+    // lines per step() call. text() once step() has returned true.
+    function CubeWriter(lut, title) {
+        this.lut = lut; this.i = 0;
+        this.parts = [
+            "TITLE \"" + String(title).replace(/"/g, "'") + "\"",
+            "# Made by " + SCRIPT_NAME + " " + VERSION,
+            "LUT_3D_SIZE " + lut.size,
+            "DOMAIN_MIN 0.0 0.0 0.0",
+            "DOMAIN_MAX 1.0 1.0 1.0"
+        ];
+    }
+    CubeWriter.prototype.step = function () {
+        var D = this.lut.data, total = this.lut.size * this.lut.size * this.lut.size;
+        var end = Math.min(total, this.i + CFG.cubeLinesPerStep), lines = [], i;
+        for (i = this.i; i < end; i++) {
+            lines.push(D[i * 3].toFixed(5) + " " + D[i * 3 + 1].toFixed(5) + " " + D[i * 3 + 2].toFixed(5));
         }
-        return lines.join("\n") + "\n";
+        this.parts.push(lines.join("\n"));
+        this.i = end;
+        return this.i >= total;
+    };
+    CubeWriter.prototype.text = function () { return this.parts.join("\n") + "\n"; };
+
+    function lutToCube(lut, title) {
+        var w = new CubeWriter(lut, title);
+        while (!w.step()) { /* keep going */ }
+        return w.text();
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -638,7 +738,9 @@
             stripBars: stripBars, parseProbeString: parseProbeString, identityParams: identityParams,
             blendParams: blendParams, createSolver: createSolver, statDistance: statDistance,
             buildTransfer: buildTransfer, applyTransfer: applyTransfer, buildLut: buildLut,
-            sampleLut: sampleLut, lutToCube: lutToCube, transferBases: transferBases
+            sampleLut: sampleLut, lutToCube: lutToCube, transferBases: transferBases, quantiles: quantiles,
+            TransferBuilder: TransferBuilder, LutBaker: LutBaker, CubeWriter: CubeWriter,
+            QUALITY: QUALITY
         };
         return;
     }
@@ -829,15 +931,6 @@
         return stripBars(cells, this.nx, this.ny);
     };
 
-    Probe.prototype.sampleTimes = function (times) {
-        var all = [], k, j;
-        for (k = 0; k < times.length; k++) {
-            var s = this.sampleFrame(times[k]);
-            for (j = 0; j < s.length; j++) { all.push(s[j]); }
-        }
-        return all;
-    };
-
     Probe.prototype.remove = function () {
         try { this.text.remove(); } catch (e) { /* already gone */ }
     };
@@ -850,38 +943,8 @@
         try { return item instanceof FootageItem && item.mainSource.isStill; } catch (e) { return false; }
     }
 
-    // ---------------------------------------------------------------------------------------------
-    // Reference analysis (cached so re-running on more shots is quick).
-    // ---------------------------------------------------------------------------------------------
+    // Reference analysis results are cached, so matching more shots to the same look is quick.
     var refCache = { key: null, info: null };
-
-    // Returns { stats, samples } for a reference item. gridX = sample columns per frame.
-    function analyzeReference(item, nFrames, gridX, gridYMax) {
-        var key = item.id + "/" + nFrames + "/" + gridX;
-        if (refCache.key === key && refCache.info) { return refCache.info; }
-        var still = isStill(item);
-        var fps = (item.frameRate && item.frameRate > 0) ? item.frameRate : 24;
-        var dur = (!still && item.duration > 0) ? item.duration : 1;
-        var comp = app.project.items.addComp(REF_COMP_NAME, item.width, item.height,
-            item.pixelAspect || 1, dur, fps);
-        var samples;
-        try {
-            var lyr = comp.layers.add(item);
-            lyr.startTime = 0;
-            var probe = new Probe(comp, lyr, gridX, gridYMax);
-            var times = [], k, n = still ? 1 : Math.max(1, nFrames);
-            for (k = 0; k < n; k++) {
-                times.push(snapToFrame(dur * (k + 0.5) / n, comp.frameDuration));
-            }
-            samples = probe.sampleTimes(times);
-            probe.remove();
-        } finally {
-            comp.remove();
-        }
-        var info = { stats: computeStats(samples), samples: samples };
-        refCache = { key: key, info: info };
-        return info;
-    }
 
     // Times (comp time) at which to look at a clip: spread across its visible range.
     function clipTimes(comp, layer, n) {
@@ -906,54 +969,6 @@
         adj.inPoint = target.inPoint;
         adj.outPoint = target.outPoint;
         return adj;
-    }
-
-    // ---------------------------------------------------------------------------------------------
-    // Match one layer to the reference.
-    // ---------------------------------------------------------------------------------------------
-    function matchLayer(comp, layer, ref, opts, log) {
-        removeOurEffects(layer);                      // re-running replaces the old grade
-        var solver = createSolver(ref, opts);
-        var probe = new Probe(comp, layer);
-        var before, after, finalParams, pass;
-        try {
-            createGradeEffects(layer, opts, log);
-            applyParams(layer, solver.params, opts);
-            var times = clipTimes(comp, layer, opts.clipFrames);
-            for (pass = 0; pass <= opts.passes; pass++) {
-                var cur = computeStats(probe.sampleTimes(times));
-                if (pass === 0) { before = cur; }
-                after = cur;
-                if (pass === opts.passes) { break; }
-                solver.update(cur);
-                applyParams(layer, solver.params, opts);
-                log("   pass " + (pass + 1) + "/" + opts.passes + "  difference " +
-                    fmt(statDistance(cur, ref), 3));
-            }
-        } finally {
-            probe.remove();
-        }
-
-        finalParams = blendParams(solver.params, opts.strength);
-        var target = layer;
-        if (opts.useAdjustmentLayer) {
-            removeOurEffects(layer);
-            target = makeAdjustmentLayer(comp, layer);
-            createGradeEffects(target, opts);
-        }
-        applyParams(target, finalParams, opts);
-
-        log("   before: black " + fmt3(before.lo) + "  white " + fmt3(before.hi) +
-            "  mid " + fmt(before.medLuma) + "  chroma " + fmt(before.chroma, 3));
-        log("   after : black " + fmt3(after.lo) + "  white " + fmt3(after.hi) +
-            "  mid " + fmt(after.medLuma) + "  chroma " + fmt(after.chroma, 3) +
-            "  (at 100% strength)");
-        log("   grade : gain " + fmt3([finalParams.gain[0] * 100, finalParams.gain[1] * 100,
-            finalParams.gain[2] * 100], 0) + "%  const " + fmt3([finalParams.offset[0] * 100,
-            finalParams.offset[1] * 100, finalParams.offset[2] * 100], 1) + "%  gamma " +
-            fmt(finalParams.gamma) + "  tint " + fmt3(finalParams.tint, 0) + "  sat " +
-            fmt(finalParams.saturation, 0));
-        return target;
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1019,61 +1034,357 @@
         return true;
     }
 
-    // Exact-match one layer: transfer the clip's colour distribution onto the reference's.
-    function matchLayerExact(comp, layer, refInfo, opts, log) {
-        removeOurEffects(layer);                      // measure the clip without an old grade
-        var probe = new Probe(comp, layer, CFG.exactGridX, CFG.exactGridYMax), src;
+    // =============================================================================================
+    // Background jobs: keeping After Effects responsive.
+    //
+    // A script that runs for more than a few seconds in one go freezes After Effects ("Not
+    // responding"), because AE can't redraw while a script runs. So a match is planned as a list
+    // of small steps, and app.scheduleTask() runs a slice of them (about a quarter of a second),
+    // hands control back to AE so it can breathe and redraw, then carries on. Measuring happens on
+    // a temporary copy of each layer, and the finished grade is put on the real layer in one
+    // step, so one Ctrl+Z removes it.
+    // =============================================================================================
+    function now() { return new Date().getTime(); }
+
+    var activeJob = null;
+    $.global.ColorMatchGraderTick = function () { if (activeJob) { activeJob.tick(); } };
+
+    function Job(ui, log) {
+        this.ui = ui; this.log = log; this.steps = []; this.i = 0;
+        this.cancelled = false; this.cleanups = []; this.finishers = [];
+        this.started = now(); this.timers = {}; this.timerOrder = [];
+    }
+    // fn() returns false to be called again (more to do), anything else when the step is done.
+    // opts: heavy = makes AE render, so give AE a break after it; undo = name of an undo step
+    // (such steps get a slice of their own, so they are a single Ctrl+Z); phase = timing bucket.
+    Job.prototype.add = function (label, fn, opts) {
+        opts = opts || {};
+        this.steps.push({ label: label, fn: fn, heavy: !!opts.heavy, undo: opts.undo || null,
+            phase: opts.phase || "other" });
+    };
+    Job.prototype.onCleanup = function (fn) { this.cleanups.push(fn); };   // runs on cancel / error / end
+    Job.prototype.onFinish = function (fn) { this.finishers.push(fn); };   // runs after success only
+    Job.prototype.start = function () {
+        activeJob = this;
+        this.ui.busy(true);
+        if (typeof app.scheduleTask === "function") { this.schedule(); }
+        else { while (activeJob === this) { this.tick(); } }     // very old AE: run straight through
+    };
+    Job.prototype.schedule = function () {
+        app.scheduleTask("ColorMatchGraderTick()", CFG.tickDelayMs, false);
+    };
+    Job.prototype.tick = function () {
+        if (this.cancelled) { this.end("Cancelled."); return; }
+        var t0 = now(), ran = 0;
+        var first = this.steps[this.i];
+        app.beginUndoGroup(SCRIPT_NAME + ": " + (first.undo || "measuring"));
         try {
-            src = probe.sampleTimes(clipTimes(comp, layer, opts.clipFrames));
-        } finally {
-            probe.remove();
-        }
-        var before = computeStats(src);
-        log("   " + src.length + " clip samples; building the colour transfer...");
-        var T = buildTransfer(src, refInfo.samples, CFG.lutIterations);
-        log("   baking a " + opts.lutSize + "x" + opts.lutSize + "x" + opts.lutSize + " LUT (can take a few seconds)...");
-        var lut = buildLut(T, opts.lutSize, opts.strength, CFG.lutSmooth);
-
-        var predictedSamples = [], k;
-        for (k = 0; k < src.length; k++) { predictedSamples.push(sampleLut(lut, src[k])); }
-        var predicted = computeStats(predictedSamples);
-
-        var stamp = new Date().getTime().toString(36);
-        var file = new File(lutFolder().fsName + "/ColorMatch_" + safeName(layer.name) + "_" + stamp + ".cube");
-        writeTextFile(file, lutToCube(lut, "ColorMatch: " + layer.name));
-        log("   LUT written: " + file.fsName);
-
-        var target = opts.useAdjustmentLayer ? makeAdjustmentLayer(comp, layer) : layer;
-        if (!addLutEffect(target, file)) {
-            if (target !== layer) { target.remove(); }
-            throw new Error("This copy of After Effects has no Apply Color LUT effect. " +
-                "Use 'Editable effects' mode, or load the .cube file in Lumetri Color > Creative > Look.");
-        }
-
-        var dBefore = statDistance(before, refInfo.stats), dPred = statDistance(predicted, refInfo.stats);
-        log("   before: black " + fmt3(before.lo) + "  white " + fmt3(before.hi) +
-            "  mid " + fmt(before.medLuma) + "  chroma " + fmt(before.chroma, 3));
-        log("   LUT   : black " + fmt3(predicted.lo) + "  white " + fmt3(predicted.hi) +
-            "  mid " + fmt(predicted.medLuma) + "  chroma " + fmt(predicted.chroma, 3) +
-            "  (predicted at " + Math.round(opts.strength * 100) + "% strength)");
-        log("   difference " + fmt(dBefore, 3) + " -> " + fmt(dPred, 3) + " (predicted)");
-
-        // Check what AE actually did (only possible when the LUT is on the layer itself).
-        if (target === layer) {
-            var check = new Probe(comp, layer, CFG.exactGridX, CFG.exactGridYMax), got;
-            try {
-                got = computeStats(check.sampleTimes(clipTimes(comp, layer, opts.clipFrames)));
-            } finally {
-                check.remove();
+            while (this.i < this.steps.length) {
+                var st = this.steps[this.i];
+                if (st.undo && ran > 0) { break; }                // undo steps start their own slice
+                this.ui.status(st.label);
+                var ts = now(), result = st.fn();
+                if (!this.timers.hasOwnProperty(st.phase)) { this.timers[st.phase] = 0; this.timerOrder.push(st.phase); }
+                this.timers[st.phase] += now() - ts;
+                ran++;
+                if (result !== false) { this.i++; }
+                if (st.heavy || st.undo || now() - t0 > CFG.sliceMs) { break; }
+                if (this.i < this.steps.length && this.steps[this.i].undo) { break; }
             }
-            var dGot = statDistance(got, refInfo.stats);
-            log("   measured in AE: difference " + fmt(dGot, 3));
-            if (dPred < dBefore * 0.7 && dGot > dBefore * 0.85) {
-                log("   ! The clip barely changed: the LUT probably wasn't loaded. Select '" + FX.LUT +
-                    "' in Effect Controls and choose the file above.");
+        } catch (e) {
+            app.endUndoGroup();
+            this.fail(e);
+            return;
+        }
+        app.endUndoGroup();
+        this.ui.progress(this.i / this.steps.length);
+        if (this.i >= this.steps.length) { this.end(null); } else { this.schedule(); }
+    };
+    Job.prototype.runCleanups = function () {
+        if (this.cleanups.length === 0) { return; }
+        app.beginUndoGroup(SCRIPT_NAME + ": tidy up");
+        for (var k = this.cleanups.length - 1; k >= 0; k--) {
+            try { this.cleanups[k](); } catch (e) { /* already gone */ }
+        }
+        app.endUndoGroup();
+        this.cleanups = [];
+    };
+    Job.prototype.timingText = function () {
+        var parts = [], k;
+        for (k = 0; k < this.timerOrder.length; k++) {
+            var ph = this.timerOrder[k];
+            if (this.timers[ph] >= 50) { parts.push(ph + " " + fmt(this.timers[ph] / 1000, 1) + " s"); }
+        }
+        return "Total " + fmt((now() - this.started) / 1000, 1) + " s" + (parts.length ? " (" + parts.join(", ") + ")" : "");
+    };
+    Job.prototype.end = function (message) {
+        this.runCleanups();
+        activeJob = null;
+        if (!message) {
+            for (var k = 0; k < this.finishers.length; k++) {
+                try { this.finishers[k](); } catch (e) { /* cosmetic only */ }
             }
         }
-        return target;
+        this.ui.busy(false);
+        this.ui.progress(message ? 0 : 1);
+        this.ui.status(message || "Done.");
+        this.log((message || "Done.") + " " + this.timingText());
+    };
+    Job.prototype.fail = function (e) {
+        this.runCleanups();
+        activeJob = null;
+        this.ui.busy(false);
+        this.ui.progress(0);
+        this.ui.status("Stopped: " + e.toString());
+        this.log("ERROR: " + e.toString() + (e.line ? " (line " + e.line + ")" : ""));
+        this.log(this.timingText());
+        alert("Something went wrong:\n" + e.toString(), SCRIPT_NAME);
+    };
+
+    // ---------------------------------------------------------------------------------------------
+    // Measuring a layer on a temporary copy, at reduced comp resolution.
+    // ---------------------------------------------------------------------------------------------
+    var DUP_NAME = "__ColorMatch measuring copy__";
+
+    // Renders at 1/2, 1/3... resolution while measuring: sampleImage() still works in full-size
+    // layer coordinates, but each frame costs a fraction to render.
+    function setMeasureResolution(comp) {
+        var old = comp.resolutionFactor;
+        var f = Math.max(1, Math.ceil(comp.width / CFG.measureMaxWidth));
+        try { comp.resolutionFactor = [f, f]; } catch (e) { /* leave as is */ }
+        return old;
+    }
+
+    // M = state object for one layer. Makes the copy and the probe.
+    function startMeasure(job, comp, layer, gridX, M) {
+        M.dup = layer.duplicate();
+        M.dup.name = DUP_NAME;
+        removeOurEffects(M.dup);                        // measure without an old ColorMatch grade
+        M.probe = new Probe(comp, M.dup, gridX, CFG.exactGridYMax);
+        M.oldRes = setMeasureResolution(comp);
+        M.samples = [];
+        job.onCleanup(function () { endMeasure(comp, M); });
+    }
+
+    function endMeasure(comp, M) {
+        if (M.probe) { M.probe.remove(); M.probe = null; }
+        if (M.dup) { try { M.dup.remove(); } catch (e) { /* gone */ } M.dup = null; }
+        if (M.oldRes) { try { comp.resolutionFactor = M.oldRes; } catch (e2) { /* ignore */ } M.oldRes = null; }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Planning a match as steps.
+    // ---------------------------------------------------------------------------------------------
+
+    // Reference: S.ref gets { stats, samples }.
+    function planReference(job, item, Q, exact, S, log) {
+        var gridX = exact ? Q.exactGridX : Q.gridX;
+        var still = isStill(item), n = still ? 1 : Q.refFrames;
+        var key = item.id + "/" + n + "/" + gridX, R = {};
+        job.add("Opening the reference", function () {
+            if (refCache.key === key && refCache.info) { S.ref = refCache.info; R.cached = true; return; }
+            var fps = (item.frameRate && item.frameRate > 0) ? item.frameRate : 24;
+            var dur = (!still && item.duration > 0) ? item.duration : 1;
+            R.comp = app.project.items.addComp(REF_COMP_NAME, item.width, item.height,
+                item.pixelAspect || 1, dur, fps);
+            job.onCleanup(function () { if (R.comp) { try { R.comp.remove(); } catch (e) { /* gone */ } R.comp = null; } });
+            var lyr = R.comp.layers.add(item);
+            lyr.startTime = 0;
+            setMeasureResolution(R.comp);
+            R.probe = new Probe(R.comp, lyr, gridX, CFG.exactGridYMax);
+            R.times = [];
+            for (var k = 0; k < n; k++) { R.times.push(snapToFrame(dur * (k + 0.5) / n, R.comp.frameDuration)); }
+            R.samples = [];
+        }, { phase: "reference" });
+        function frameStep(k) {
+            return function () {
+                if (R.cached) { return; }
+                var got = R.probe.sampleFrame(R.times[k]);
+                for (var j = 0; j < got.length; j++) { R.samples.push(got[j]); }
+            };
+        }
+        for (var k = 0; k < n; k++) {
+            job.add("Reading the reference (frame " + (k + 1) + " of " + n + ")", frameStep(k),
+                { heavy: true, phase: "reference" });
+        }
+        job.add("Analysing the reference", function () {
+            if (!R.cached) {
+                R.probe.remove();
+                R.comp.remove(); R.comp = null;
+                S.ref = { stats: computeStats(R.samples), samples: R.samples };
+                refCache = { key: key, info: S.ref };
+            }
+            var st = S.ref.stats;
+            log("   reference: black " + fmt3(st.lo) + "  white " + fmt3(st.hi) + "  mid " + fmt(st.medLuma) +
+                "  chroma " + fmt(st.chroma, 3) + "  (" + st.n + " samples" + (R.cached ? ", cached" : "") + ")");
+            if (S.onReference) { S.onReference(st); }
+        }, { phase: "reference" });
+    }
+
+    // Adds steps that read the clip's frames (on the copy) into M.samples. The first frame's
+    // samples are also kept on their own (M.firstFrame, at time M.times[0]) for the final check.
+    function planClipFrames(job, comp, layer, Q, M, label, phase, resetFirst) {
+        var times = clipTimes(comp, layer, Q.clipFrames);
+        M.times = times;
+        function frameStep(k) {
+            return function () {
+                if (k === 0 && resetFirst) { M.samples = []; }
+                var got = M.probe.sampleFrame(times[k]);
+                if (k === 0) { M.firstFrame = got; }
+                for (var j = 0; j < got.length; j++) { M.samples.push(got[j]); }
+            };
+        }
+        for (var k = 0; k < times.length; k++) {
+            job.add(label + " (frame " + (k + 1) + " of " + times.length + ")", frameStep(k),
+                { heavy: true, phase: phase });
+        }
+    }
+
+    function planExact(job, comp, layer, Q, opts, S, log, made) {
+        var name = layer.name, M = {}, L = {};
+        job.add("Preparing '" + name + "'", function () {
+            log("Matching '" + name + "' - exact (3D LUT)...");
+            startMeasure(job, comp, layer, Q.exactGridX, M);
+        }, { phase: "measuring clip" });
+        planClipFrames(job, comp, layer, Q, M, "Reading '" + name + "'", "measuring clip", false);
+        job.add("Tidying up", function () { endMeasure(comp, M); }, { phase: "measuring clip" });
+
+        job.add("Building the colour transfer for '" + name + "'", function () {
+            if (!L.tb) {
+                L.before = computeStats(M.samples);
+                L.tb = new TransferBuilder(M.samples, S.ref.samples, Q.iterations);
+            }
+            return L.tb.step();
+        }, { phase: "LUT maths" });
+        job.add("Baking the LUT for '" + name + "'", function () {
+            if (!L.baker) { L.baker = new LutBaker(L.tb.result(), Math.min(Q.lutCompute, opts.lutSize)); }
+            return L.baker.step();
+        }, { phase: "LUT maths" });
+        job.add("Smoothing the LUT for '" + name + "'", function () {
+            return L.baker.finishStep(opts.strength, CFG.lutSmooth, opts.lutSize);
+        }, { phase: "LUT maths" });
+        job.add("Checking the LUT for '" + name + "'", function () {
+            L.lut = L.baker.result(opts.lutSize);
+            var pred = [], k;
+            for (k = 0; k < M.samples.length; k++) { pred.push(sampleLut(L.lut, M.samples[k])); }
+            L.predicted = computeStats(pred);
+            var predFirst = [];
+            for (k = 0; k < M.firstFrame.length; k++) { predFirst.push(sampleLut(L.lut, M.firstFrame[k])); }
+            L.expectFirst = statDistance(computeStats(predFirst), S.ref.stats);
+            L.beforeFirst = statDistance(computeStats(M.firstFrame), S.ref.stats);
+            L.writer = new CubeWriter(L.lut, "ColorMatch: " + name);
+        }, { phase: "LUT maths" });
+        job.add("Writing the LUT file for '" + name + "'", function () {
+            if (!L.writer.step()) { return false; }
+            var stamp = now().toString(36);
+            L.file = new File(lutFolder().fsName + "/ColorMatch_" + safeName(name) + "_" + stamp + ".cube");
+            writeTextFile(L.file, L.writer.text());
+            log("   LUT written: " + L.file.fsName);
+        }, { phase: "LUT maths" });
+
+        job.add("Applying the grade to '" + name + "'", function () {
+            removeOurEffects(layer);
+            var target = opts.useAdjustmentLayer ? makeAdjustmentLayer(comp, layer) : layer;
+            if (!addLutEffect(target, L.file)) {
+                if (target !== layer) { target.remove(); }
+                throw new Error("This copy of After Effects has no Apply Color LUT effect. " +
+                    "Use 'Editable effects', or load the .cube file in Lumetri Color > Creative > Look.");
+            }
+            made.push(target);
+            var dBefore = statDistance(L.before, S.ref.stats), dPred = statDistance(L.predicted, S.ref.stats);
+            log("   before: black " + fmt3(L.before.lo) + "  white " + fmt3(L.before.hi) +
+                "  mid " + fmt(L.before.medLuma) + "  chroma " + fmt(L.before.chroma, 3));
+            log("   LUT   : black " + fmt3(L.predicted.lo) + "  white " + fmt3(L.predicted.hi) +
+                "  mid " + fmt(L.predicted.medLuma) + "  chroma " + fmt(L.predicted.chroma, 3) +
+                "  (predicted at " + Math.round(opts.strength * 100) + "% strength)");
+            log("   difference " + fmt(dBefore, 3) + " -> " + fmt(dPred, 3) + " (predicted)");
+            // Check what AE actually did, on the first measured frame, against what the LUT should
+            // give on that same frame (only possible with the LUT on the layer itself).
+            if (target === layer) {
+                var check = new Probe(comp, layer, Q.exactGridX, CFG.exactGridYMax), got;
+                var oldRes = setMeasureResolution(comp);
+                try {
+                    got = computeStats(check.sampleFrame(M.times[0]));
+                } finally {
+                    check.remove();
+                    try { comp.resolutionFactor = oldRes; } catch (e) { /* ignore */ }
+                }
+                var dGot = statDistance(got, S.ref.stats);
+                log("   check in AE (one frame): difference " + fmt(L.beforeFirst, 3) + " -> " + fmt(dGot, 3) +
+                    " (expected " + fmt(L.expectFirst, 3) + ")");
+                if (L.expectFirst < L.beforeFirst * 0.7 && dGot > L.beforeFirst * 0.85) {
+                    log("   ! The clip barely changed: the LUT probably wasn't loaded. Select '" + FX.LUT +
+                        "' in Effect Controls and choose the file above.");
+                } else if (dGot > L.expectFirst + 0.1) {
+                    log("   ! AE's result differs from the expected one. Check that '" + FX.LUT +
+                        "' is the last effect on the layer and uses the file above.");
+                }
+            }
+        }, { undo: "apply grade", phase: "applying" });
+    }
+
+    function planEffects(job, comp, layer, Q, opts, S, log, made) {
+        var name = layer.name, M = {}, L = { opts: {} }, k;
+        for (k in opts) { if (opts.hasOwnProperty(k)) { L.opts[k] = opts[k]; } }   // own copy per layer
+        job.add("Preparing '" + name + "'", function () {
+            log("Matching '" + name + "' - editable effects...");
+            startMeasure(job, comp, layer, Q.gridX, M);
+            createGradeEffects(M.dup, L.opts, log);
+            L.solver = createSolver(S.ref.stats, L.opts);
+            applyParams(M.dup, L.solver.params, L.opts);
+        }, { phase: "measuring clip" });
+        function adjustStep(pass) {
+            return function () {
+                var cur = computeStats(M.samples);
+                if (pass === 0) { L.before = cur; }
+                L.after = cur;
+                if (pass < Q.passes) {
+                    L.solver.update(cur);
+                    applyParams(M.dup, L.solver.params, L.opts);
+                    log("   pass " + (pass + 1) + "/" + Q.passes + "  difference " + fmt(statDistance(cur, S.ref.stats), 3));
+                }
+            };
+        }
+        for (var pass = 0; pass <= Q.passes; pass++) {
+            planClipFrames(job, comp, layer, Q, M, "Measuring '" + name + "' pass " + pass + "/" + Q.passes,
+                "measuring clip", true);
+            job.add("Adjusting '" + name + "'", adjustStep(pass), { phase: "solving" });
+        }
+        job.add("Tidying up", function () { endMeasure(comp, M); }, { phase: "measuring clip" });
+        job.add("Applying the grade to '" + name + "'", function () {
+            removeOurEffects(layer);
+            var P = blendParams(L.solver.params, opts.strength);
+            var target = opts.useAdjustmentLayer ? makeAdjustmentLayer(comp, layer) : layer;
+            createGradeEffects(target, L.opts, null);
+            applyParams(target, P, L.opts);
+            made.push(target);
+            log("   before: black " + fmt3(L.before.lo) + "  white " + fmt3(L.before.hi) +
+                "  mid " + fmt(L.before.medLuma) + "  chroma " + fmt(L.before.chroma, 3));
+            log("   after : black " + fmt3(L.after.lo) + "  white " + fmt3(L.after.hi) +
+                "  mid " + fmt(L.after.medLuma) + "  chroma " + fmt(L.after.chroma, 3) + "  (at 100% strength)");
+            log("   grade : gain " + fmt3([P.gain[0] * 100, P.gain[1] * 100, P.gain[2] * 100], 0) +
+                "%  const " + fmt3([P.offset[0] * 100, P.offset[1] * 100, P.offset[2] * 100], 1) +
+                "%  gamma " + fmt(P.gamma) + "  tint " + fmt3(P.tint, 0) + "  sat " + fmt(P.saturation, 0));
+        }, { undo: "apply grade", phase: "applying" });
+    }
+
+    // The whole match: reference, then each layer, then the optional upscale.
+    function planMatch(job, comp, layers, refItem, opts, log, onReference) {
+        var Q = QUALITY[opts.quality], S = { onReference: onReference }, made = [], i;
+        planReference(job, refItem, Q, opts.exact, S, log);
+        for (i = 0; i < layers.length; i++) {
+            (opts.exact ? planExact : planEffects)(job, comp, layers[i], Q, opts, S, log, made);
+        }
+        if (opts.upscale) {
+            job.add("Making the upscaled comp", function () {
+                makeUpscaledComp(comp, opts.upscaleTarget, opts.renderQueue, log);
+            }, { undo: "upscale", phase: "upscale" });
+        }
+        job.onFinish(function () {
+            for (var k = 1; k <= comp.numLayers; k++) { comp.layer(k).selected = false; }
+            for (k = 0; k < made.length; k++) { made[k].selected = true; }
+            log("Tweak the 'ColorMatch' effects in the Effect Controls panel if you like.");
+        });
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1232,10 +1543,6 @@
         var swatchLabel = swatchRow.add("statictext", undefined, "(not analysed yet)");
         swatchLabel.preferredSize.width = 140;
 
-        var refFramesRow = refPanel.add("group");
-        refFramesRow.add("statictext", undefined, "Frames to study in a reference video:");
-        var refFramesEt = refFramesRow.add("edittext", undefined, String(CFG.defaultRefFrames));
-        refFramesEt.characters = 4;
 
         // --- 2. How to match ----------------------------------------------------------------
         var optPanel = win.add("panel", undefined, "2. How to match");
@@ -1283,15 +1590,13 @@
             strEt.text = String(v); strSlider.value = v;
         };
 
-        var numRow = optPanel.add("group");
-        var passesLbl = numRow.add("statictext", undefined, "Refine passes:");
-        var passesEt = numRow.add("edittext", undefined, String(CFG.defaultPasses));
-        passesEt.characters = 3;
-        passesEt.helpTip = "More passes = closer match, slower. 0 = just measure, no grade. 3-6 is plenty.";
-        numRow.add("statictext", undefined, "  Clip frames:");
-        var clipFramesEt = numRow.add("edittext", undefined, String(CFG.defaultClipFrames));
-        clipFramesEt.characters = 3;
-        clipFramesEt.helpTip = "How many frames across each selected clip are measured.";
+        var qRow = optPanel.add("group");
+        qRow.add("statictext", undefined, "Quality:");
+        var qualityDd = qRow.add("dropdownlist", undefined, []);
+        for (var qi = 0; qi < QUALITY.length; qi++) { qualityDd.add("item", QUALITY[qi].label); }
+        qualityDd.selection = DEFAULT_QUALITY;
+        qualityDd.helpTip = "How much is measured. Fast: 1 frame of your clip, 2 of the reference. " +
+            "Balanced: 2 and 3. Best: 3 and 5, with more sample points. Fast is several times quicker than Best.";
 
         var putRow = optPanel.add("group");
         putRow.add("statictext", undefined, "Put the grade:");
@@ -1323,6 +1628,15 @@
         removeBtn.helpTip = "Removes ColorMatch effects from the selected layers, or deletes a selected ColorMatch adjustment layer.";
         var checkBtn = goRow.add("button", undefined, "Check Effects");
         checkBtn.helpTip = "Lists which colour correction effects this copy of After Effects has.";
+
+        var progRow = win.add("group");
+        progRow.alignChildren = ["fill", "center"];
+        var progBar = progRow.add("progressbar", undefined, 0, 100);
+        progBar.preferredSize.width = 260;
+        var cancelBtn = progRow.add("button", undefined, "Cancel");
+        cancelBtn.enabled = false;
+        var statusTxt = win.add("statictext", undefined, "Ready.");
+        statusTxt.preferredSize.width = 380;
 
         var logBox = win.add("edittext", undefined, "", { multiline: true, readonly: true, scrolling: true });
         logBox.preferredSize = [380, 150];
@@ -1366,19 +1680,23 @@
             try { win.layout.layout(true); } catch (e) { /* ignore */ }
         }
 
-        function readInt(et, def, lo, hi) {
-            var v = parseInt(et.text, 10);
-            if (isNaN(v)) { v = def; }
-            v = clamp(v, lo, hi);
-            et.text = String(v);
-            return v;
-        }
+        // What the background job shows while it works.
+        var ui = {
+            busy: function (on) {
+                matchBtn.enabled = removeBtn.enabled = checkBtn.enabled = upNowBtn.enabled = !on;
+                cancelBtn.enabled = on;
+            },
+            status: function (text) { statusTxt.text = text; },
+            progress: function (f) { progBar.value = Math.round(clamp(f, 0, 1) * 100); }
+        };
+        cancelBtn.onClick = function () {
+            if (activeJob) { activeJob.cancelled = true; statusTxt.text = "Cancelling..."; }
+        };
 
         function updateMode() {
             var exact = rbExact.value;
             exactGroup.enabled = exact;
             effGroup.enabled = !exact;
-            passesLbl.enabled = passesEt.enabled = !exact;
         }
         rbExact.onClick = rbEffects.onClick = updateMode;
 
@@ -1404,6 +1722,7 @@
         };
 
         matchBtn.onClick = function () {
+            if (activeJob) { alert("A match is already running. Wait for it, or press Cancel.", SCRIPT_NAME); return; }
             var comp = app.project.activeItem;
             if (!(comp instanceof CompItem)) {
                 alert("Open a composition and select the layer(s) you want to grade.", SCRIPT_NAME);
@@ -1441,9 +1760,7 @@
                 matchTint: cbTint.value,
                 matchSaturation: cbSat.value,
                 strength: clamp(strSlider.value / 100, 0, 1),
-                passes: readInt(passesEt, CFG.defaultPasses, 0, 12),
-                clipFrames: readInt(clipFramesEt, CFG.defaultClipFrames, 1, 12),
-                refFrames: readInt(refFramesEt, CFG.defaultRefFrames, 1, 24),
+                quality: qualityDd.selection ? qualityDd.selection.index : DEFAULT_QUALITY,
                 useAdjustmentLayer: rbAdj.value
             };
             if (!opts.exact && !(opts.matchLevels || opts.matchBrightness || opts.matchTint || opts.matchSaturation)) {
@@ -1459,36 +1776,11 @@
             }
 
             logBox.text = "";
-            var t0 = new Date().getTime();
-            app.beginUndoGroup(SCRIPT_NAME + ": match grade");
-            try {
-                log("Analysing reference '" + refName + "'...");
-                var refInfo = opts.exact ?
-                    analyzeReference(ref, opts.refFrames, CFG.exactGridX, CFG.exactGridYMax) :
-                    analyzeReference(ref, opts.refFrames, CFG.gridX, CFG.gridYMax);
-                var refStats = refInfo.stats;
-                showSwatches(refStats);
-                log("   reference: black " + fmt3(refStats.lo) + "  white " + fmt3(refStats.hi) +
-                    "  mid " + fmt(refStats.medLuma) + "  chroma " + fmt(refStats.chroma, 3) +
-                    "  (" + refStats.n + " samples)");
-                var made = [];
-                for (i = 0; i < layers.length; i++) {
-                    log("Matching '" + layers[i].name + "' (" + (i + 1) + "/" + layers.length + ")" +
-                        (opts.exact ? " - exact (3D LUT)..." : " - editable effects..."));
-                    made.push(opts.exact ? matchLayerExact(comp, layers[i], refInfo, opts, log) :
-                        matchLayer(comp, layers[i], refStats, opts, log));
-                }
-                for (i = 1; i <= comp.numLayers; i++) { comp.layer(i).selected = false; }
-                for (i = 0; i < made.length; i++) { made[i].selected = true; }
-                if (opts.upscale) { makeUpscaledComp(comp, opts.upscaleTarget, opts.renderQueue, log); }
-                log("Done in " + fmt((new Date().getTime() - t0) / 1000, 1) + " s. " +
-                    "Tweak the 'ColorMatch' effects in the Effect Controls panel if you like.");
-            } catch (e) {
-                log("ERROR: " + e.toString() + (e.line ? " (line " + e.line + ")" : ""));
-                alert("Something went wrong:\n" + e.toString(), SCRIPT_NAME);
-            } finally {
-                app.endUndoGroup();
-            }
+            log("Analysing reference '" + refName + "' (" + QUALITY[opts.quality].label + " quality, " +
+                (opts.exact ? "exact 3D LUT" : "editable effects") + ")...");
+            var job = new Job(ui, log);
+            planMatch(job, comp, layers, ref, opts, log, showSwatches);
+            job.start();      // runs in the background; the panel and After Effects stay usable
         };
 
         removeBtn.onClick = function () {

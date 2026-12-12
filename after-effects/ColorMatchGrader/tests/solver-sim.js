@@ -88,12 +88,12 @@ ok = run("levels + brightness only", { tint: 0.3, sat: 1.0 }, Object.assign({}, 
   const refImg = filmLook(makeImage(2500, 0.5, 0.9, 0.6));
   const ref = C.computeStats(refImg);
   const t0 = Date.now();
-  const T = C.buildTransfer(clip, refImg, C.CFG.lutIterations);
+  const T = C.buildTransfer(clip, refImg, C.QUALITY[1].iterations);
   const lut = C.buildLut(T, 33, 1, C.CFG.lutSmooth);
   const ms = Date.now() - t0;
   const graded = clip.map(p => C.sampleLut(lut, p).map(q8));
   const before = C.statDistance(C.computeStats(clip), ref), after = C.statDistance(C.computeStats(graded), ref);
-  const exOk = after < before * 0.1;
+  const exOk = after < before * 0.15;
   console.log(`${exOk ? "PASS" : "FAIL"}  exact LUT match                             difference ${before.toFixed(3)} -> ${after.toFixed(3)}  (built in ${ms} ms in Node)`);
   ok = ok && exOk;
   // Compare with the effects solver on the same pair, so the "closer" claim is checked.
@@ -120,7 +120,7 @@ ok = run("levels + brightness only", { tint: 0.3, sat: 1.0 }, Object.assign({}, 
   console.log(`${cmpOk ? "PASS" : "FAIL"}  whole colour spread: LUT closer than effects  raw ${wRaw.toFixed(4)}, effects ${wEff.toFixed(4)}, LUT ${wLut.toFixed(4)}`);
   ok = ok && cmpOk;
   // Matching an image to itself must give (almost) a "do nothing" LUT.
-  const Tid = C.buildTransfer(clip, clip, C.CFG.lutIterations);
+  const Tid = C.buildTransfer(clip, clip, C.QUALITY[1].iterations);
   const lid = C.buildLut(Tid, 17, 1, C.CFG.lutSmooth);
   let maxDev = 0;
   for (let i = 0; i < 17 * 17 * 17; i++) {

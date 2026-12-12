@@ -44,6 +44,34 @@ Comp Now** does the same for whatever comp is open, without matching.
 Detail-preserving Upscale enlarges cleanly with sharp edges, but it can't invent real detail
 that isn't in the footage. That needs an AI upscaler (e.g. Topaz Video AI), which isn't part of AE.
 
+## Speed, and keeping After Effects responsive
+
+A match runs **in the background, in small slices**. The script uses `app.scheduleTask()` to
+do about a quarter of a second of work at a time, then hands control back to After Effects
+before carrying on. So AE doesn't freeze or show "Not responding", and the panel shows a
+**progress bar**, what it's doing, and a **Cancel** button. Cancel removes every temporary
+layer and comp and leaves your clip exactly as it was.
+
+| Quality | Clip frames | Reference frames | Points per frame | Renders (Exact / Editable) |
+|---------|-------------|------------------|------------------|----------------------------|
+| Fast | 1 | 2 | 144 / 60 | 4 / 6 |
+| **Balanced** (default) | 2 | 3 | 336 / 84 | 6 / 13 |
+| Best | 3 | 5 | 576 / 144 | 9 / 23 |
+
+Other ways the script saves time:
+- While measuring, comps render at reduced resolution (about 960 px wide). Colour statistics
+  don't need full resolution.
+- The LUT maths runs on a 17³, 25³ or 33³ grid (Fast, Balanced, Best) and is then smoothly
+  resized to the LUT size you chose. That's up to 12× less work than evaluating every point,
+  for the same result.
+- Percentiles come from a histogram instead of sorting, which is slow in ExtendScript.
+- The reference is analysed once and remembered, so matching more shots to it is quicker.
+
+The time each part took is printed at the end of the log, for example
+`Total 14.2 s (reference 5.1 s, measuring clip 4.0 s, LUT maths 3.3 s, applying 1.8 s)`.
+If it's still slow, those numbers show where the time goes. Reading frames from a long H.264
+or 4K reference video is often the slowest part: use **Fast**, or a still frame as the reference.
+
 ## Install
 
 1. Copy `ColorMatchGrader.jsx` into the ScriptUI Panels folder:
@@ -68,17 +96,17 @@ project hasn't been saved yet.
 
 | Control | Meaning |
 |---------|---------|
-| Frames to study in a reference video | Frames spread across the reference clip that are pooled. A still always uses 1. |
-| LUT size | 33×33×33 is the usual size; 17 builds faster. |
+| Quality | Fast / Balanced / Best: how many frames and points are measured (see the table above). |
+| LUT size | 33×33×33 is the usual size; 17 makes a smaller file. |
 | Strength | 100% = full match. Lower values blend back towards the original (baked into the LUT in Exact mode). |
-| Refine passes | Editable mode only: measure-and-adjust rounds. 3-6 is plenty. |
-| Clip frames | Frames across each of your clips that are measured. |
 | Put the grade on the layer / on an adjustment layer | An adjustment layer is trimmed to the clip and placed right above it. Note that it also affects anything underneath it. |
 | Remove Grade | Removes the `ColorMatch ...` effects from the selected layers, or deletes a selected ColorMatch adjustment layer. |
 | Check Effects | Lists which colour correction effects your copy of AE has. |
 
-Running Match again replaces the old grade rather than adding a second one on top. Each button
-press is a single **Undo** step.
+Running Match again replaces the old grade rather than adding a second one on top. The grade is
+worked out on a temporary copy of each layer and put on the real layer in one go, so a single
+**Ctrl+Z** removes it. (Pressing Ctrl+Z again steps back through the script's own measuring,
+which changes nothing visible.)
 
 ## How it works
 
@@ -94,7 +122,8 @@ spread matches the reference's (1D histogram matching). That's repeated 10 times
 directions rotated, until the clip's whole 3D colour cloud has the reference's shape. Each step
 is a smooth 1D curve, so any colour can be pushed through the same steps, including every point
 of the LUT. The LUT is then lightly smoothed, which stops banding. The script predicts the result
-before writing the file, then measures the clip in AE to confirm it.
+before writing the file. Afterwards it measures one frame in AE and compares it with the
+prediction for that same frame, which shows whether AE really loaded and applied the LUT.
 
 **Editable effects.** The script measures black and white points, median brightness, midtone
 tint and saturation. Then it measures the graded clip again each pass and nudges each effect
@@ -108,8 +137,9 @@ towards the reference.
 - If your footage is in Log, put your normal conversion LUT on the layer **first**. The script
   measures the layer after its existing effects and adds its grade at the end.
 - Hidden layers (eye switch off) can't be sampled.
-- Building a 33³ LUT in ExtendScript can take several seconds or more on slower machines. Pick
-  17 for speed.
+- The LUT is built from the frames that were measured. If a shot changes a lot over time (a
+  sunset, a light switching on), it fits the measured frames best. Use **Best**, or split the
+  shot and match each part.
 
 ## Tests (no After Effects needed)
 
@@ -122,7 +152,9 @@ The mock runs the real script and evaluates the real `sampleImage()` expression 
 pixels. It parses the `.cube` the script writes, the way AE would, and applies it with its own
 trilinear lookup. It checks both match modes, effect substitutes, a cancelled file box, the
 file-permission message, adjustment layers, Remove, upscaling with and without Detail-preserving
-Upscale, the Render Queue and Check Effects. On a "whole colour spread" measure (sliced
+Upscale, the Render Queue and Check Effects. It also checks the background running. The Match
+click returns at once and the work runs in separate scheduled slices. Cancel part-way leaves
+nothing behind. The grade lands as one undo step. And the comp's resolution is put back afterwards. On a "whole colour spread" measure (sliced
 Wasserstein distance), Exact match gets about 2-4x closer to the reference than Editable effects.
 The mock can't prove how After Effects itself renders, so the first real run in AE is still the
 final test.

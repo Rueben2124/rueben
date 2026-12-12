@@ -102,6 +102,12 @@ class AVLayer {
   get index() { return this.comp.list.indexOf(this) + 1; }
   property(k) { if (k === "ADBE Effect Parade") return this.parade; if (k === "ADBE Text Properties") return this.textProps;
     if (k === "ADBE Transform Group") { const self = this; return { property: n => n === "ADBE Scale" ? { setValue(v) { self.scale = v; } } : null }; } return null; }
+  duplicate() {
+    const d = new AVLayer(this.comp, this.name, this.width, this.height, this.pixelFn);
+    d.inPoint = this.inPoint; d.outPoint = this.outPoint; d.source = this.source;
+    for (const e of this.parade.list) { const ne = d.parade.addProperty(e.matchName); ne.name = e.name; ne.props.forEach((p, i) => p.value = e.props[i].value); ne.lut = e.lut; }
+    const l = this.comp.list; l.splice(l.indexOf(this), 0, d); return d;
+  }
   moveBefore(other) { const l = this.comp.list; l.splice(l.indexOf(this), 1); l.splice(l.indexOf(other), 0, this); }
   remove() { const l = this.comp.list; l.splice(l.indexOf(this), 1); }
   sampleImage(pt, r, post, t) {
@@ -120,7 +126,7 @@ class TextDocProp {
   }
 }
 class CompItem extends Item {
-  constructor(name, w, h, pa, dur, fps) { super(name); this.width = w; this.height = h; this.pixelAspect = pa; this.duration = dur;
+  constructor(name, w, h, pa, dur, fps) { super(name); this.resolutionFactor = [1, 1]; this.width = w; this.height = h; this.pixelAspect = pa; this.duration = dur;
     this.frameRate = fps; this.frameDuration = 1 / fps; this.list = []; const self = this;
     this.layers = {
       addText(txt) { const L = new AVLayer(self, txt, self.width, self.height, () => [0, 0, 0]); const d = new TextDocProp(self);
@@ -195,19 +201,25 @@ class File { constructor(p) { this.fsName = p; this.error = ""; } open(m) { this
 File.openDialog = () => null;
 const systemCalls = [];
 class Window extends Widget { center() {} show() {} }
-const alerts = [], lutPrompts = [];
+const alerts = [], lutPrompts = [], undoGroups = [], tasks = [];
 let writePref = 1;
 const sandbox = {
-  app: { project, version: "17.0.0", beginUndoGroup() {}, endUndoGroup() {},
+  app: { project, version: "17.0.0", beginUndoGroup(n) { undoGroups.push(n); }, endUndoGroup() {},
+         scheduleTask(code, delay, repeat) { tasks.push(code); return tasks.length; },
          preferences: { getPrefAsLong: (sec, key) => key === "Pref_SCRIPTING_FILE_NETWORK_SECURITY" ? writePref : 0 } },
   CompItem, FootageItem, FolderItem, AVLayer, SolidSource, PlaceholderSource, Panel, Window, File, Folder,
   PropertyValueType: { OneD: 1 }, LayerQuality: { BEST: 2 }, LayerSamplingQuality: { BICUBIC: 1 },
   system: { callSystem: (c) => { systemCalls.push(c); return ""; } },
-  $: { os: "Windows 10" }, writeLn() {},
+  $: { os: "Windows 10", global: null }, writeLn() {},
   alert: (m) => { if (/will now ask you for a LUT file/.test(m)) { lutPrompts.push(m); return; } alerts.push(m); console.log("ALERT:", m); },
 };
 sandbox.thisPanel = new Panel("panel");
-vm.runInNewContext(src.replace(/\}\)\(this\);\s*$/, "})(thisPanel);"), sandbox);
+vm.createContext(sandbox);
+sandbox.$.global = sandbox;
+vm.runInContext(src.replace(/\}\)\(this\);\s*$/, "})(thisPanel);"), sandbox);
+// After Effects runs scheduled tasks between its own work; here, run them until none are left.
+function runTasks(limit) { let n = 0; while (tasks.length && (limit === undefined || n < limit)) { vm.runInContext(tasks.shift(), sandbox); n++; } return n; }
+function match() { find("button", "Match Selected Layer(s)").onClick(); return runTasks(); }
 
 const find = (type, text) => widgets.find(w => w.type === type && w.text === text);
 const logBox = widgets.find(w => w.type === "edittext" && w.text.indexOf("ready") !== -1);
@@ -231,7 +243,7 @@ const rawStats = C.computeStats(rawSamples);
 
 console.log("\n=== Editable effects mode ===");
 setMode(false);
-find("button", "Match Selected Layer(s)").onClick();
+match();
 console.log(logBox.text);
 check(alerts.length === 0, "no alerts");
 check(!comp.list.some(l => l.name.indexOf("__ColorMatch") === 0), "probe layer removed");
@@ -240,19 +252,44 @@ check(clip.parade.list.map(e => e.name + "=" + e.matchName).join("|") ===
   "ColorMatch Brightness=ADBE Easy Levels2|ColorMatch Levels & Cast=ADBE CHANNEL MIXER|ColorMatch Midtone Tint=ADBE Color Balance 2|ColorMatch Saturation=ADBE Vibrance",
   "four named effects on the clip, in order");
 const diffs = (logBox.text.match(/difference ([\d.]+)/g) || []).map(s => parseFloat(s.split(" ")[1]));
-check(diffs.length === 5 && diffs[4] < diffs[0] * 0.5, "difference shrinks over the passes: " + diffs.join(" -> "));
+check(diffs.length === 4 && diffs[3] < diffs[0] * 0.5, "difference shrinks over the passes: " + diffs.join(" -> "));
 const gradedStats = C.computeStats(grid((u, v) => applyEffects(clipPixel(u, v, 5), clip.parade)));
 const effectsGraded = grid((u, v) => applyEffects(clipPixel(u, v, 5), clip.parade));
 check(C.statDistance(gradedStats, refStats) < C.statDistance(rawStats, refStats) * 0.5,
   `graded clip is closer to the reference (${C.statDistance(rawStats, refStats).toFixed(3)} -> ${C.statDistance(gradedStats, refStats).toFixed(3)})`);
 
-// 2. Re-run replaces the grade instead of stacking it.
+check(!comp.list.some(l => l.name.indexOf("__ColorMatch measuring copy") === 0), "temporary measuring copy removed");
+check(comp.resolutionFactor[0] === 1, "comp resolution restored after measuring");
+{
+  const i = undoGroups.lastIndexOf("ColorMatch Grader: apply grade");
+  check(i !== -1 && undoGroups.slice(i + 1).every(n => n !== "ColorMatch Grader: measuring"), "the grade is applied as one undo step, after all measuring");
+}
+// The click must return straight away and leave the work to scheduled slices.
+undoGroups.length = 0;
 find("button", "Match Selected Layer(s)").onClick();
+const queuedAfterClick = tasks.length, slices = runTasks();
+check(queuedAfterClick === 1 && slices > 5, `click returns at once; work ran in ${slices} separate slices`);
+check(find("button", "Match Selected Layer(s)").enabled === true && find("button", "Cancel").enabled === false, "buttons re-enabled after the job");
+
+// Cancel part-way: nothing left behind, clip keeps its previous grade.
+const effectsBefore = clip.parade.list.map(e => e.name + e.props.map(p => p.value).join()).join("|");
+find("button", "Match Selected Layer(s)").onClick();
+runTasks(3);
+check(find("button", "Cancel").enabled === true && find("button", "Match Selected Layer(s)").enabled === false, "while running: Cancel on, Match off");
+find("button", "Cancel").onClick();
+runTasks();
+check(/Cancelled/.test(logBox.text), "cancel is reported");
+check(!comp.list.some(l => l.name.indexOf("__ColorMatch") === 0) && !project.all.some(i => i.name.indexOf("__ColorMatch") === 0), "cancel leaves no temporary layers or comps");
+check(clip.parade.list.map(e => e.name + e.props.map(p => p.value).join()).join("|") === effectsBefore, "cancel leaves the clip's grade untouched");
+check(comp.resolutionFactor[0] === 1, "cancel restores the comp resolution");
+
+// 2. Re-run replaces the grade instead of stacking it.
+match();
 check(clip.parade.list.length === 4, "re-running replaces the old grade (still 4 effects)");
 
 // 3. Adjustment layer mode.
 selectOnly(clip); setPut(true);
-find("button", "Match Selected Layer(s)").onClick();
+match();
 const adj = comp.list.find(l => l.adjustmentLayer);
 check(!!adj && adj.index === clip.index - 1, "adjustment layer created directly above the clip");
 check(clip.parade.list.length === 0 && adj.parade.list.length === 4, "effects moved to the adjustment layer");
@@ -265,7 +302,7 @@ check(!comp.list.some(l => l.adjustmentLayer), "Remove Grade deletes the adjustm
 // 5. A missing effect gets a substitute.
 disabledFx.add("ADBE Vibrance");
 selectOnly(clip); setPut(false);
-find("button", "Match Selected Layer(s)").onClick();
+match();
 const satFx = clip.parade.list.find(e => e.name === "ColorMatch Saturation");
 check(satFx && satFx.matchName === "ADBE HUE SATURATION" && satFx.v("Master Saturation") !== 0,
   "Vibrance missing -> Hue/Saturation used instead (Master Saturation " + (satFx ? Math.round(satFx.v("Master Saturation")) : "?") + ")");
@@ -282,7 +319,7 @@ const sliced = (a, b) => {   // whole-colour-cloud distance, as in solver-sim.js
     for (let q = 0; q < Q; q++) { const f = (q + .5) / Q; tot += Math.abs(C.percentile(pa, f) - C.percentile(pb, f)); } }
   return tot / (D * Q); };
 setMode(true); setPut(false); selectOnly(clip);
-find("button", "Match Selected Layer(s)").onClick();
+match();
 console.log(logBox.text);
 check(alerts.length === 0, "no error alerts");
 check(lutPrompts.length === 1 && lutPrompts[0].indexOf(lastCube) !== -1, "user told which .cube file to pick");
@@ -292,25 +329,29 @@ check(clip.parade.list.length === 1 && clip.parade.list[0].name === "ColorMatch 
 const lutGraded = grid((u, v) => applyEffects(clipPixel(u, v, 5), clip.parade));
 const wRaw = sliced(rawSamples, refSamples), wEff = sliced(effectsGraded, refSamples), wLut = sliced(lutGraded, refSamples);
 check(wLut < wEff && wLut < wRaw * 0.25, `whole colour spread vs reference: raw ${wRaw.toFixed(4)}, editable ${wEff.toFixed(4)}, LUT ${wLut.toFixed(4)}`);
-check(/measured in AE: difference/.test(logBox.text) && !/barely changed/.test(logBox.text), "result measured in AE, no 'LUT not loaded' warning");
+{
+  const m = /check in AE \(one frame\): difference ([\d.]+) -> ([\d.]+) \(expected ([\d.]+)\)/.exec(logBox.text);
+  check(m && Math.abs(+m[2] - +m[3]) < 0.02 && +m[2] < +m[1] * 0.2 && !/barely changed|differs from/.test(logBox.text),
+    "AE's result matches the prediction on the checked frame" + (m ? ` (${m[1]} -> ${m[2]}, expected ${m[3]})` : ""));
+}
 check(!comp.list.some(l => l.name.indexOf("__ColorMatch") === 0), "probe layers removed");
 
 // User cancels AE's file box -> warning.
 cancelLutDialog = true;
-find("button", "Match Selected Layer(s)").onClick();
+match();
 check(/barely changed: the LUT probably wasn't loaded/.test(logBox.text), "cancelled file box is detected and explained");
 cancelLutDialog = false;
 
 // Exact match on an adjustment layer.
 setPut(true); selectOnly(clip);
-find("button", "Match Selected Layer(s)").onClick();
+match();
 const adj2 = comp.list.find(l => l.adjustmentLayer);
 check(adj2 && adj2.parade.list.length === 1 && adj2.parade.list[0].lut && clip.parade.list.length === 0, "exact match on an adjustment layer");
 selectOnly(adj2); find("button", "Remove Grade").onClick();
 
 // Writing files not allowed -> clear message, nothing done.
 writePref = 0; alerts.length = 0; setPut(false); selectOnly(clip);
-find("button", "Match Selected Layer(s)").onClick();
+match();
 check(alerts.length === 1 && /Allow Scripts to Write Files/.test(alerts[0]), "explains the 'Allow Scripts to Write Files' preference");
 writePref = 1; alerts.length = 0;
 
@@ -319,7 +360,7 @@ console.log("\n=== Upscale ===");
 find("checkbox", "After matching, make an upscaled comp:").value = true;   // 4K UHD is the default choice
 find("checkbox", "Add it to the Render Queue").value = true;
 selectOnly(clip);
-find("button", "Match Selected Layer(s)").onClick();
+match();
 const up = project.all.find(i => i instanceof CompItem && /Upscaled/.test(i.name));
 check(up && up.name === "Shot 01 - Upscaled 3840x2160" && up.width === 3840 && up.height === 2160, "upscaled comp made: " + (up && up.name));
 const upFx = up && up.list[0].parade.list[0];
